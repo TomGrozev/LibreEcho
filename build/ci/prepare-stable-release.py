@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -27,10 +28,34 @@ COMMIT = re.compile(r"^[0-9a-f]{40}$")
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 FEATURES = ("airplay2", "tts", "wakeword", "stt", "assistant")
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def fail(message: str) -> None:
     raise SystemExit(f"ERROR: {message}")
+
+
+def release_rules_path(target: str) -> Path | None:
+    """Return the target's release rules module when its branch ships one."""
+    path = ROOT / "tools" / f"{target}_release_rules.py"
+    return path if path.is_file() and not path.is_symlink() else None
+
+
+def check_release_artifacts(target: str, artifacts: list[Path]) -> None:
+    """Run the target's release rules scan over the prepared assets."""
+    rules = release_rules_path(target)
+    if rules is None:
+        return
+    command = [
+        sys.executable, str(ROOT / "tools/check-release-components.py"),
+        "--target-rules", str(rules),
+    ]
+    for path in artifacts:
+        command.extend(["--artifacts", str(path)])
+    result = subprocess.run(command, text=True, capture_output=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        fail(f"release artifact gate failed: {detail}")
 
 
 def sha256(path: Path) -> str:
@@ -381,6 +406,7 @@ def main() -> int:
 
     sums = output / f"{prefix}-SHA256SUMS"
     sums.write_text("".join(f"{sha256(path)}  {path.name}\n" for path in sorted(copied)), encoding="ascii")
+    check_release_artifacts(target, sorted(copied))
     print(f"release_dir={output}")
     print(f"release_tag={release_tag}")
     print(f"asset_count={len(copied) + 1}")
