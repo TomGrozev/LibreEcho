@@ -8,7 +8,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 CI = ROOT / 'build/ci'
 sys.path.insert(0, str(CI))
-from target_registry import load_target, userspace_tools_profile, validate_descriptor
+from target_registry import load_target, userspace_tools_profile, validate_descriptor, verification_contract
 
 VALIDATOR = CI / 'validate-targets.py'
 TARGETS = ('radar_puffin', 'biscuit', 'lidar')
@@ -60,6 +60,20 @@ class UserspaceToolsProfileTests(unittest.TestCase):
         wrong['platform']['userspace_tools_profile'] = 'mt8167-arm64'
         with self.assertRaises(ValueError):
             validate_descriptor(wrong, 'lidar')
+
+    def test_lidar_declares_its_kernel_and_verifier_contract(self):
+        descriptor = load_target('lidar')
+        self.assertIn('MT7668_SDIO=y', descriptor['kernel']['required_config'])
+        self.assertIn('SND_SOC_MT8516_AMAZON_LIDAR=y',
+                      descriptor['kernel']['required_config'])
+        self.assertEqual(verification_contract('lidar'),
+                         'lidar_recovery_image_contract=PASS')
+        result = subprocess.run(
+            [sys.executable, '-B', str(VALIDATOR), '--targets', 'lidar', '--shell'],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('KERNEL_REQUIRED_CONFIG=(', result.stdout)
+        self.assertIn('MT7668_SDIO=y', result.stdout)
 
     def test_every_known_target_validates(self):
         for target in TARGETS:

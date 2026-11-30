@@ -177,9 +177,11 @@ class DescriptorTests(unittest.TestCase):
             require_shared_kernel(['biscuit'])
 
     def test_verification_contract_comes_from_the_descriptor(self):
-        for target in KNOWN_TARGETS:
+        for target in ('radar_puffin', 'biscuit'):
             self.assertEqual(verification_contract(target),
                              target_registry.LEGACY_VERIFICATION_CONTRACT)
+        self.assertEqual(verification_contract('lidar'),
+                         load_target('lidar')['platform']['verification_contract'])
         descriptor = load_target('radar_puffin')
         descriptor['platform']['verification_contract'] = 'mt8167_recovery_image_contract=PASS'
         with mock.patch.object(target_registry, 'load_target', return_value=descriptor):
