@@ -486,6 +486,11 @@ MBEDTLS_BUILDER="$TOOLS_DIR/mbedtls/build_mbedtls.sh"
 MBEDTLS_SOURCE_LOCK="$TOOLS_DIR/mbedtls/SOURCE.lock"
 ADBD_BUILDER="$TOOLS_DIR/adbd/build_adbd.sh"
 BOOT_ENVELOPE_GENERATOR="$IMAGE_TOOLS_DIR/generate_boot_envelope.py"
+# Lidar needs the public MT7668 firmware pair. No stock boot readback is read:
+# the MT8167 builder generates its own MediaTek header and appends our DTB as
+# the sole tree.
+LIDAR_WIFI_PATCH="${LIBREECHO_LIDAR_WIFI_PATCH:-$INPUTS/mt7668pr2h.bin}"
+LIDAR_WIFI_LICENCE="${LIBREECHO_LIDAR_WIFI_LICENCE:-$INPUTS/LICENCE.mediatek}"
 # The ARM32 v1 bridge is the default for both legacy targets. Lidar only ships
 # signed v3 OTA images, because its boot chain has no v1 updater slot.
 if [[ -z "$OTA_FORMAT" ]]; then
@@ -692,6 +697,26 @@ fi
 # The MT8167 Lidar builder builds its own MediaTek envelope from generated
 # header constants; there is no separate envelope generator and no stock boot
 # readback for it.
+if [[ "$KERNEL_ARCH" == arm64 ]]; then
+  # The MT7668 firmware pair is public and pinned; the override paths only
+  # let a lab stage byte-identical copies, never different bytes.
+  [[ "$LIDAR_WIFI_PATCH" == "$INPUTS/mt7668pr2h.bin" ]] || {
+    echo "ERROR: the Lidar Wi-Fi patch must be the pinned public input $INPUTS/mt7668pr2h.bin" >&2
+    exit 1
+  }
+  [[ "$LIDAR_WIFI_LICENCE" == "$INPUTS/LICENCE.mediatek" ]] || {
+    echo "ERROR: the MediaTek firmware licence must be the pinned public input $INPUTS/LICENCE.mediatek" >&2
+    exit 1
+  }
+  [[ -f "$LIDAR_WIFI_PATCH" && ! -L "$LIDAR_WIFI_PATCH" ]] || {
+    echo "ERROR: missing or unsafe MT7668 Wi-Fi patch: $LIDAR_WIFI_PATCH" >&2
+    exit 1
+  }
+  [[ -f "$LIDAR_WIFI_LICENCE" && ! -L "$LIDAR_WIFI_LICENCE" ]] || {
+    echo "ERROR: missing or unsafe MediaTek firmware licence: $LIDAR_WIFI_LICENCE" >&2
+    exit 1
+  }
+fi
 [[ -f "$OTA_PUBLIC_KEY" && ! -L "$OTA_PUBLIC_KEY" ]] || { echo "ERROR: missing OTA public key" >&2; exit 1; }
 if [[ "$IMAGE_PROFILE" == ota && "$OTA_SIGNING_MODE" == local ]]; then
   [[ -f "$OTA_SIGNING_KEY" && ! -L "$OTA_SIGNING_KEY" ]] || {
@@ -797,6 +822,9 @@ if [[ "$FEATURES_ENABLED" == 1 ]]; then
     }
     pinned_inputs+=(speexdsp-SpeexDSP-1.2.1.tar.gz melspectrogram.onnx embedding_model.onnx alexa_v0.1.onnx)
   fi
+fi
+if [[ "$KERNEL_ARCH" == arm64 ]]; then
+  pinned_inputs+=(mt7668pr2h.bin LICENCE.mediatek)
 fi
 for pinned_input in "${pinned_inputs[@]}"; do
   verify_pinned_input "$pinned_input"
@@ -2536,6 +2564,7 @@ else
     --feature-policy "$FEATURE_POLICY" \
     --bootctl "$OTA_BOOTCTL" \
     --update-verifier "$OTA_VERIFIER" --ota-public-key "$OTA_PUBLIC_KEY" \
+    --wifi-patch "$LIDAR_WIFI_PATCH" --wifi-licence "$LIDAR_WIFI_LICENCE" \
     --tinyplay "$RUN/tinyplay" --tinycap "$RUN/tinycap" --tinymix "$RUN/tinymix" \
     --wpa-supplicant "$WPA_SUPPLICANT" \
     --ui-bundle "$UI_BUNDLE" --ui-source "$UI_SOURCE" \
@@ -2844,6 +2873,12 @@ else
   # The stock boot stays owner-only: only its identity is recorded, and the
   # builder reads it in place rather than copying it into the run.  A
   # constants-only build records the empty path and no digest.
+  lidar_wifi_patch_sha="$(sha256sum "$LIDAR_WIFI_PATCH" | awk '{print $1}')"
+  lidar_wifi_licence_sha="$(sha256sum "$LIDAR_WIFI_LICENCE" | awk '{print $1}')"
+  lidar_image_record="lidar_wifi_patch=$LIDAR_WIFI_PATCH
+lidar_wifi_patch_sha256=$lidar_wifi_patch_sha
+lidar_wifi_licence=$LIDAR_WIFI_LICENCE
+lidar_wifi_licence_sha256=$lidar_wifi_licence_sha"
 fi
 
 cat > "$RUN/provenance.txt" <<EOF
