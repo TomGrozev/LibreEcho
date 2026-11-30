@@ -12,14 +12,19 @@ where your model stands. Being able to unlock a model is only the start.
 
 ## Scope: which models this guide covers
 
-Today every target is an **MT8163, ARM32** board. The Product target schema
-pins `soc: mt8163`, `arch: arm32`, one kernel defconfig and one tools profile,
-so this guide covers models on the same chip: the Echo Plus 1st Gen (`sonar`),
-Echo Spot 1st Gen (`rook`), Echo Show 5 1st Gen (`checkers`) and similar.
+The target schema is not tied to one SoC. A descriptor pins its `soc` and its
+`arch` (the kernel architecture, while every target's userspace and OTA
+manifests stay armv7/armhf), and the tools and build entry points take the
+defconfig, tools profile and DTB verifier from it. The shipped descriptors
+show both: the Echo 2nd Gen (`radar_puffin`) and Echo Dot 2nd Gen (`biscuit`)
+are MT8163/arm32, and the Echo Plus 2nd Gen (`lidar`) is MT8167/arm64. This
+guide covers a model on either chip: the Echo Plus 1st Gen (`sonar`), Echo
+Spot 1st Gen (`rook`) and Echo Show 5 1st Gen (`checkers`) are MT8163 like
+`biscuit`, so they follow the worked example unchanged.
 
-A model on another SoC (MT8516 for the Echo Dot 3rd Gen, Echo 3rd Gen, Echo
-Plus 2nd Gen, Echo Studio) needs a kernel platform port, a new tools profile and
-a schema change before any of the steps below apply. Open a product issue to
+A model on another SoC (MT8516 for the Echo Dot 3rd Gen, Echo 3rd Gen and
+Echo Studio) needs a kernel platform port, a userspace tools profile and a
+target descriptor before any of the steps below apply. Open a product issue to
 plan that first.
 
 ## Safety first
@@ -355,7 +360,9 @@ Then add the target to:
 | `release/target.schema.json` | the new `target_id`, `release_slug`, fastboot product and `hw_profile` enums, plus an `allOf` identity block like the `biscuit` one |
 | `build/ci/target_registry.py` | `KNOWN_TARGETS` and the expected `(slug, products, hw_profile)` identity |
 | `build/ci/validate-targets.py`, `build/build.sh` | the default and usage target lists |
+| `tools/lidar_release_rules.py` | the target's release rules module: donor manifest schema and boot-chain signatures, passed with `--target-rules` |
 | `.github/workflows/build-release.yml`, `.github/workflows/publish-release.yml` | the `targets` input description and the target choice list |
+| `.github/workflows/release-gate.yml` | the target list in the `target-contracts` job's descriptor loop |
 | `release/amonet-pins.json` | the model's community amonet archive: name, size, SHA-256 and each reviewed LK build's payload |
 | `tools/libreecho-install.py` | `AMONET_PINS` (kept equal to `amonet-pins.json` by tests), `USERDATA_TARGET_BYTES`, `ADB_DEVICE_PROP`, `TARGET_INDEX`; then regenerate `tools/libreecho-install.py.sha256` |
 | `tools/run-one-shot.sh` | the board, recovery and fastboot product matches, and the slug |
