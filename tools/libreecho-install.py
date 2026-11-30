@@ -303,7 +303,7 @@ LIDAR_CHAIN_SOURCES = {
     },
     "amonet": {
         "url": "https://github.com/TomGrozev/amonet.git",
-        "commit": "1b94106f2ab0327b99acf1a15cc02617f1d68916",
+        "commit": "2e984635a7eb72441e1b89d96668f71ae8650b9f",
     },
 }
 # Kaeru's utils/requirements.txt with every version fixed; liblk has no release
@@ -1841,14 +1841,18 @@ def lidar_build_chain_images(chain_dir: Path | str, backup_dir: Path | str, *,
     return chain_dir
 
 
-def run_lidar_bootrom_step(chain_dir: Path | str, *, timeout: float = 1200) -> None:
+def run_lidar_bootrom_step(chain_dir: Path | str, *, backup_dir: Path | str,
+                           timeout: float = 1200) -> None:
     """Run the chain writer from its directory and check its final result.
 
     The writer owns the exact write order (expdb, tee1, BOOT0 area 1 with sector
-    0 last) and its own readback verification. It prints the final marker only
-    after all of that; anything else means the chain is incomplete.
+    0 last) and its own readback verification. It also re-checks the backup
+    manifest and restore-drill report before the first write, so both are passed
+    here. It prints the final marker only after all of that; anything else means
+    the chain is incomplete.
     """
     chain_dir = Path(chain_dir)
+    backup_dir = Path(backup_dir)
     writer = chain_dir / "modules" / "lidar_chain.py"
     _safe_regular(writer)
     require_host_commands("python3")
@@ -1864,6 +1868,8 @@ def run_lidar_bootrom_step(chain_dir: Path | str, *, timeout: float = 1200) -> N
         "--preloader", str(chain_dir / "preloader.img"),
         "--kaeru", str(chain_dir / "lidar-kaeru.bin"),
         "--tee", str(chain_dir / "tee-payload.bin"),
+        "--backup", str(backup_dir),
+        "--drill-report", str(backup_dir / LIDAR_DRILL_REPORT),
         "--yes",
     ]
     result = _run_command(command, timeout, cwd=chain_dir, stdin=subprocess.DEVNULL)
@@ -1879,6 +1885,7 @@ def run_lidar_bootrom_step(chain_dir: Path | str, *, timeout: float = 1200) -> N
 def install_lidar_chain(
     chain_dir: Path | str,
     *,
+    backup_dir: Path | str,
     fastboot_bin: str,
     fastboot_serial: str,
     fastboot_timeout: float,
@@ -1886,7 +1893,7 @@ def install_lidar_chain(
 ) -> str:
     """Check the owner-built chain, run its BROM flow, require Kaeru LIDAR."""
     chain_dir = validate_lidar_chain(chain_dir)
-    run_lidar_bootrom_step(chain_dir, timeout=bootrom_timeout)
+    run_lidar_bootrom_step(chain_dir, backup_dir=backup_dir, timeout=bootrom_timeout)
     print("BOOTCHAIN STAGE: chain installed; waiting for Kaeru fastboot.", flush=True)
     serial = wait_for_fastboot_serial(
         fastboot_bin, fastboot_serial, fastboot_timeout,
@@ -3502,7 +3509,7 @@ def one_shot(
                 lidar_build_chain_images(chain_dir, backup_root)
                 validate_lidar_chain(chain_dir)
                 install_lidar_chain(
-                    chain_dir,
+                    chain_dir, backup_dir=backup_root,
                     fastboot_bin=fastboot_bin, fastboot_serial=fastboot_serial,
                     fastboot_timeout=fastboot_timeout,
                 )

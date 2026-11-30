@@ -813,19 +813,22 @@ class LidarChainInstallerTests(unittest.TestCase):
     def test_bootrom_step_runs_the_writer_with_explicit_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             chain = self._chain(Path(temporary))
+            backup = chain / "backup"
             done = subprocess.CompletedProcess(
                 ["python3"], 0, "writing expdb, tee1, BOOT0\nAMONET LIDAR CHAIN WRITTEN\n", "")
             with mock.patch.object(INSTALLER, "require_host_commands"), \
                  mock.patch.object(INSTALLER, "sys") as fake_sys, \
                  mock.patch.object(INSTALLER, "_run_command", return_value=done) as run:
                 fake_sys.stdin.isatty.return_value = False
-                INSTALLER.run_lidar_bootrom_step(chain)
+                INSTALLER.run_lidar_bootrom_step(chain, backup_dir=backup)
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0], [
                 "python3", str(chain / "modules" / "lidar_chain.py"),
                 "--preloader", str(chain / "preloader.img"),
                 "--kaeru", str(chain / "lidar-kaeru.bin"),
                 "--tee", str(chain / "tee-payload.bin"),
+                "--backup", str(backup),
+                "--drill-report", str(backup / INSTALLER.LIDAR_DRILL_REPORT),
                 "--yes",
             ])
             self.assertEqual(run.call_args.kwargs["cwd"], chain)
@@ -842,12 +845,14 @@ class LidarChainInstallerTests(unittest.TestCase):
                      mock.patch.object(INSTALLER, "_run_command", return_value=done):
                     fake_sys.stdin.isatty.return_value = False
                     with self.assertRaisesRegex(INSTALLER.InstallerError, "did not finish with"):
-                        INSTALLER.run_lidar_bootrom_step(chain)
+                        INSTALLER.run_lidar_bootrom_step(
+                            chain, backup_dir=chain / "backup")
 
     def test_install_lidar_chain_validates_then_runs_and_requires_kaeru_lidar(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             chain = root / "chain"
+            backup = root / "backup"
             with mock.patch.object(INSTALLER, "validate_lidar_chain", return_value=chain) as validate, \
                  mock.patch.object(INSTALLER, "run_lidar_bootrom_step") as bootrom, \
                  mock.patch.object(INSTALLER, "wait_for_fastboot_serial",
@@ -855,12 +860,12 @@ class LidarChainInstallerTests(unittest.TestCase):
                  mock.patch.object(INSTALLER, "verify_fastboot_product") as product:
                 self.assertEqual(
                     INSTALLER.install_lidar_chain(
-                        chain, fastboot_bin="fastboot",
+                        chain, backup_dir=backup, fastboot_bin="fastboot",
                         fastboot_serial="auto", fastboot_timeout=5),
                     "SERIAL",
                 )
             validate.assert_called_once_with(chain)
-            bootrom.assert_called_once_with(chain, timeout=1200)
+            bootrom.assert_called_once_with(chain, backup_dir=backup, timeout=1200)
             self.assertEqual(wait.call_args.args[:3], ("fastboot", "auto", 5))
             product.assert_called_once_with("fastboot", "SERIAL", "lidar")
 
@@ -1348,13 +1353,15 @@ class LidarHardwareAcceptanceTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(INSTALLER, "validate_lidar_chain"))
                 stack.enter_context(mock.patch.object(INSTALLER, "default_lidar_chain_dir",
                                                       return_value=root / "chain"))
+                stack.enter_context(mock.patch.object(INSTALLER, "default_lidar_backup_dir",
+                                                      return_value=root / "backup"))
                 stack.enter_context(mock.patch.object(INSTALLER, "lidar_prepare_chain_tools"))
                 stack.enter_context(mock.patch.object(INSTALLER, "validate_lidar_chain_tools"))
                 stack.enter_context(mock.patch.object(INSTALLER, "lidar_build_chain_images"))
                 stack.enter_context(mock.patch.object(
                     INSTALLER, "lidar_backup_and_drill",
                     side_effect=lambda *a, **k: order.append("backup")))
-                stack.enter_context(mock.patch.object(
+                chain_write = stack.enter_context(mock.patch.object(
                     INSTALLER, "install_lidar_chain",
                     side_effect=INSTALLER.InstallerError("stop after the chain write")))
                 stack.enter_context(mock.patch.object(
@@ -1369,6 +1376,7 @@ class LidarHardwareAcceptanceTests(unittest.TestCase):
                         execute_hardware=True, open_browser=False, target="lidar",
                         build_lidar_chain=True, allow_unaccepted_target=True)
         self.assertEqual(order, ["backup"])
+        self.assertEqual(chain_write.call_args.kwargs["backup_dir"], root / "backup")
 
 
 class LidarBackupBehaviourTests(unittest.TestCase):
