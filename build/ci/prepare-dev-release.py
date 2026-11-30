@@ -16,7 +16,8 @@ from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from amonet_pins import amonet_record
-from target_registry import DEFAULT, asset_prefix, contract_target, descriptor_sha256, hardware_accepted, load_target
+from target_registry import (DEFAULT, asset_prefix, contract_target, descriptor_sha256, hardware_accepted,
+                             load_target, verification_contract)
 from ota_v2_product import (  # noqa: E402
     load_feature_contract,
     validate_control_tar,
@@ -373,7 +374,7 @@ def main() -> int:
     verification = run / "verify.log"
     regular(verification)
     verify_text = verification.read_text(encoding="utf-8")
-    if "arm32_recovery_image_contract=PASS" not in verify_text or "status=PREPARED_NOT_FLASHED" not in verify_text:
+    if verification_contract(target) not in verify_text or "status=PREPARED_NOT_FLASHED" not in verify_text:
         fail("independent image verification did not pass")
 
     output = args.output_dir.resolve()

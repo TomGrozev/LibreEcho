@@ -15,7 +15,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from amonet_pins import amonet_record
-from target_registry import DEFAULT, asset_prefix, contract_target, descriptor_sha256, hardware_accepted, load_target
+from target_registry import (DEFAULT, asset_prefix, contract_target, descriptor_sha256, hardware_accepted,
+                             load_target, verification_contract)
 from ota_v2_product import (  # noqa: E402
     load_feature_contract,
     validate_control_tar,
@@ -258,7 +259,7 @@ def main() -> int:
             record = ssh_files.get(path, {}) if isinstance(ssh_files, dict) else {}
             if record.get("sha256") != candidate[field]:
                 fail(f"candidate SSH manifest identity mismatch: {field}")
-    if "arm32_recovery_image_contract=PASS" not in verification.read_text(encoding="utf-8"):
+    if verification_contract(target) not in verification.read_text(encoding="utf-8"):
         fail("independent image verification did not pass")
 
     ota = sorted(run.glob("*.ota.tar"))
