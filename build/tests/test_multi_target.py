@@ -112,7 +112,9 @@ class DescriptorTests(unittest.TestCase):
         radar, biscuit = map(load_target, PARITY_TARGETS)
         for field in ('kernel', 'soc', 'arch', 'features', 'layout_profiles'):
             self.assertEqual(radar[field], biscuit[field])
-        # Operator decision (0.14.0): both targets are hardware-accepted.
+        # Radar and Biscuit are hardware-accepted; Lidar keeps its own ARM64
+        # kernel and stays experimental until its acceptance test passes.
+        self.assertIs(load_target('lidar')['hardware_accepted'], False)
         self.assertIs(radar['hardware_accepted'], True)
         self.assertIs(biscuit['hardware_accepted'], True)
 
@@ -240,7 +242,7 @@ class DescriptorTests(unittest.TestCase):
                          ('mt8167_arm64_defconfig', 'mediatek/libreecho-lidar.dtb'))
         self.assertIs(data['hardware_accepted'], False)
         self.assertEqual(accepted_targets(), PARITY_TARGETS)
-        self.assertNotIn('lidar', INSTALLER_TARGETS)
+        self.assertIn('lidar', KNOWN_TARGETS)
         # A cross-SoC descriptor is rejected in either direction.
         for target, soc in (('radar_puffin', 'mt8167'), ('lidar', 'mt8163')):
             changed = load_target(target); changed['soc'] = soc
@@ -276,7 +278,7 @@ class DescriptorTests(unittest.TestCase):
             with self.assertRaises(ContractError):
                 validate_control_tar(bundle('mt8163'), root / 'public.hex', 'v1', '', expected_target='lidar')
 
-    def test_unaccepted_lidar_cannot_prepare_a_stable_release(self):
+    def test_experimental_lidar_cannot_prepare_a_stable_release(self):
         self.assertFalse(hardware_accepted('lidar'))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -293,15 +295,23 @@ class DescriptorTests(unittest.TestCase):
         self.assertEqual(descriptor_sha256('biscuit'), '7edf76eaddbf4b30ffe95e4d4b4ffe2bbdf4b28e82920c042b977cba7e34803e')
 
     def test_installer_embedded_mapping_matches_descriptors(self):
-        expected = {t: {k: load_target(t)[k] for k in ('release_slug', 'fastboot_products')} for t in KNOWN_TARGETS}
-        self.assertEqual(INSTALLER.TARGET_INDEX, expected)
-        for product, target in [('RADAR', 'radar_puffin'), ('BISCUIT', 'biscuit')]:
+        self.assertEqual(set(INSTALLER.TARGET_INDEX), set(KNOWN_TARGETS))
+        for target in KNOWN_TARGETS:
+            descriptor = load_target(target)
+            entry = INSTALLER.TARGET_INDEX[target]
+            self.assertEqual((entry['release_slug'], entry['fastboot_products']),
+                             (descriptor['release_slug'], descriptor['fastboot_products']), target)
+            self.assertEqual(entry['soc'], descriptor['soc'], target)
+            self.assertEqual(entry['arch'], descriptor['arch'], target)
+            self.assertEqual(entry['hw_profile'], descriptor['platform']['hw_profile'], target)
+            self.assertEqual(entry['boot_slots'], ['boot_a', 'boot_b'], target)
+        for product, target in [('RADAR', 'radar_puffin'), ('BISCUIT', 'biscuit'), ('LIDAR', 'lidar')]:
             self.assertEqual(target_from_product(product), target)
             with mock.patch.object(INSTALLER, '_run_command', return_value=subprocess.CompletedProcess([], 0, '', 'product: ' + product)):
                 self.assertEqual(INSTALLER.verify_fastboot_product('mock', 'fixture'), target)
-                self.assertEqual(INSTALLER.verify_fastboot_product('mock', 'fixture', 'radar_puffin', 'radar_puffin'), 'radar_puffin')
-                if target == 'biscuit':
-                    with self.assertRaises(INSTALLER.InstallerError): INSTALLER.verify_fastboot_product('mock', 'fixture', 'radar_puffin')
+                self.assertEqual(INSTALLER.verify_fastboot_product('mock', 'fixture', target, target), target)
+                wrong = next(t for t in KNOWN_TARGETS if t != target)
+                with self.assertRaises(INSTALLER.InstallerError): INSTALLER.verify_fastboot_product('mock', 'fixture', wrong)
 
     def test_old_expdb_erase_guard_and_brom_path_are_gone(self):
         for name in ('LEGACY_EXPDB_ERASE_CLOSURES', 'require_legacy_expdb_erase', 'download_amonet',
@@ -378,15 +388,15 @@ class DescriptorTests(unittest.TestCase):
         with self.assertRaises(ValueError): route({**request, 'targets': ['biscuit'], 'board': 'radar_puffin'}, 'release/0.14.0', 'workflow_dispatch')
 
     def test_stable_release_requires_hardware_accepted_targets(self):
-        self.assertEqual(accepted_targets(), KNOWN_TARGETS)
+        self.assertEqual(accepted_targets(), PARITY_TARGETS)
         request = {'schema': 'libreecho-release-request-v1', 'purpose': 'prd', 'publish': True, 'channel': 'stable', 'version': '0.14.0',
                    'release_tag': 'radar-puffin-v0.14.0', 'release_notes': 'release/radar-puffin-v0.14.0.md', 'ssh_enabled': 'disabled'}
-        accepted = lambda target: target != 'biscuit'
+        accepted = lambda target: target == 'radar_puffin'
         with mock.patch.object(target_registry, 'hardware_accepted', side_effect=accepted):
             self.assertEqual(accepted_targets(), ('radar_puffin',))
         with mock.patch('release_route.hardware_accepted', side_effect=accepted):
             route({**request, 'targets': ['radar_puffin']}, 'release/0.14.0', 'workflow_dispatch')
-            for targets in (['biscuit'], list(PARITY_TARGETS)):
+            for targets in (['biscuit'], ['lidar'], list(PARITY_TARGETS)):
                 with self.subTest(targets=targets), self.assertRaisesRegex(ValueError, 'hardware-accepted'):
                     route({**request, 'targets': targets}, 'release/0.14.0', 'workflow_dispatch')
 

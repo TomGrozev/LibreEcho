@@ -44,8 +44,6 @@ TARGETS = {
 ARCHIVE_NAMES = {"radar_puffin": "amonet-radar-v1.0.0.zip", "biscuit": "amonet-biscuit-v2.0.0.zip"}
 REAL_ARCHIVES = [Path.home() / "Downloads" / name for name in ARCHIVE_NAMES.values()]
 ARCHIVE_ZIPS = {target: Path.home() / "Downloads" / name for target, name in ARCHIVE_NAMES.items()}
-
-
 def completed(argv, rc=0, out="", err=""):
     return subprocess.CompletedProcess(argv, rc, out, err)
 

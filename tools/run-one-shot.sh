@@ -36,6 +36,8 @@ for ((i=0; i<${#options[@]}; i++)); do
     --adb-bin) adb_bin="$(option_value --adb-bin)" ;;
     --fastboot-serial) serial="$(option_value --fastboot-serial \
       "set SERIAL to the device serial from 'fastboot devices' or 'adb devices', or pass auto")" ;;
+    --amonet-zip) option_value --amonet-zip "path to the pinned Amonet ZIP" >/dev/null ;;
+    --lidar-backup-dir) option_value --lidar-backup-dir "host directory for the Lidar boot-chain backup" >/dev/null ;;
     --state-root) state_root="$(option_value --state-root)" ;;
     --install-id) install_id="$(option_value --install-id)" ;;
   esac
@@ -53,7 +55,7 @@ if [[ -z "$target" && ( "$action" == continue-one-shot || "$reinstall" == 1 ) ]]
     target="$(python3 -c '
 import json, sys
 board = json.load(open(sys.argv[1])).get("board", "radar_puffin")
-print(board if board in ("radar_puffin", "biscuit") else "")
+print(board if board in ("radar_puffin", "biscuit", "lidar") else "")
 ' "$state_file")"
     if [[ -n "$target" ]]; then echo "Target from saved installer state: $target"; fi
   fi
@@ -68,6 +70,7 @@ if [[ -z "$target" && ( "$action" == continue-one-shot || "$reinstall" == 1 ) &&
     case "$adb_product" in
       *radar*|*puffin*) target=radar_puffin ;;
       *biscuit*) target=biscuit ;;
+      *lidar*) target=lidar ;;
     esac
     if [[ -n "$target" ]]; then echo "Target from bound ADB device identity: $target"; fi
   done
@@ -85,12 +88,14 @@ if [[ -z "$target" ]]; then
   case "$product" in
     *'product: RADAR'*) target=radar_puffin ;;
     *'product: BISCUIT'*) target=biscuit ;;
+    *'product: LIDAR'*) target=lidar ;;
     *) echo 'ERROR: unknown product; explicit --target required' >&2; exit 2 ;;
   esac
 fi
 case "$target" in
   radar_puffin) slug=radar-puffin ;;
   biscuit) slug=biscuit ;;
+  lidar) slug=lidar ;;
   *) echo "ERROR: unknown target: $target" >&2; exit 2 ;;
 esac
 
@@ -106,8 +111,11 @@ print(release.get("tag_name", ""))
 ')"
   # A repository-global latest is usable ONLY if it contains this target's
   # installation asset. It must never silently select another board.
-  expected_prefix="libreecho-$TAG"
-  [[ "$target" == radar_puffin ]] || expected_prefix="libreecho-$slug-${TAG#radar-puffin-}"
+  case "$target" in
+    radar_puffin) expected_prefix="libreecho-$TAG" ;;
+    lidar) expected_prefix="libreecho-lidar-${TAG#radar-puffin-}" ;;
+    *) expected_prefix="libreecho-$slug-${TAG#radar-puffin-}" ;;
+  esac
   printf '%s' "$release_json" | python3 -c '
 import json,sys
 r=json.load(sys.stdin)
@@ -124,8 +132,11 @@ if [[ ! "$TAG" =~ ^radar-puffin-(v[0-9]+\.[0-9]+\.[0-9]+|(nightly|build)-[0-9a-f
 fi
 
 base="https://github.com/${repo}/releases/download/${TAG}"
-prefix="libreecho-${TAG}"
-[[ "$target" == radar_puffin ]] || prefix="libreecho-${slug}-${TAG#radar-puffin-}"
+case "$target" in
+  radar_puffin) prefix="libreecho-${TAG}" ;;
+  lidar) prefix="libreecho-lidar-${TAG#radar-puffin-}" ;;
+  *) prefix="libreecho-${slug}-${TAG#radar-puffin-}" ;;
+esac
 work="$(mktemp -d "${TMPDIR:-/tmp}/libreecho-installer.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
