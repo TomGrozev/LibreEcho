@@ -1113,7 +1113,12 @@ class InstallerPublicationTests(unittest.TestCase):
         self.assertIn("## 3. Run the installer", guide)
         self.assertLess(guide.index("## 2. Connect the device"), guide.index("## 3. Run the installer"))
         self.assertIn("fastboot flash brick", guide)
-        self.assertNotIn("BROM", guide)
+        # BROM is documented only for the stock Lidar path; Radar and Biscuit
+        # still enter fastboot directly on the stock bootloader.
+        for heading in ("### Echo 2nd Gen (`radar_puffin`)",
+                        "### Echo Dot 2nd Gen (`biscuit`, experimental)"):
+            section = guide.split(heading, 1)[1].split("\n### ", 1)[0]
+            self.assertNotIn("BROM", section)
         self.assertIsNone(re.search(r"\bshort(ing)? the\b|CLK-to-GND|BROM short", guide, re.I))
 
     def test_install_docs_use_bottom_usb_pins_and_fastboot_without_shorting(self) -> None:
