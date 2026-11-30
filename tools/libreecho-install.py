@@ -255,10 +255,26 @@ GPT_FIX_NEXT_STEPS = (
     "running old LibreEcho to bootloader or fastboot, and do not boot it again after the kit: "
     "the old OS overwrites the Kaeru chain in expdb (issue #325)."
 )
+# Platform AGENTS.md, "Boot-chain safety" rule 2, requires the chain
+# generation to be established before any flash write. On the amonet v2.0.0
+# chain expdb[0:16] starts with the MTK image header of the Kaeru LK-stage
+# payload; an ASCII FASTBOOT_PLEASE marker there means the chain is broken.
+EXPDB_PREFIX_BYTES = 16
+MTK_IMAGE_MAGIC = LK_MAGIC.to_bytes(4, "little")
+FASTBOOT_PLEASE = b"FASTBOOT_PLEASE"
+KAERU_CHAIN_GENERATION = "kaeru-v2"
+# Lidar Kaeru fastboot USB identity.
+LIDAR_FASTBOOT_VID = 0x0BB4
+LIDAR_FASTBOOT_PID = 0x0C01
+LIDAR_FETCH_MAX = 0x100000
+# MT8167 BROM (MediaTek preloader USB download mode).
+LIDAR_BROM_VID = 0x0E8D
+LIDAR_BROM_PID = 0x0003
 # The Lidar chain is built and assembled on the owner's machine; the installer
 # never downloads it. It builds the images into the host chain directory and
 # runs the writer from there. The preloader is the 2019 build from boot area 1.
 LIDAR_PRELOADER_SHA256 = "fb987ad9cd2af5e4d86e6476f1f154e555795d915d247a23110b80ed0363de45"
+LIDAR_CHAIN_FILES = ("lidar-kaeru.bin", "tee-payload.bin", "preloader.img")
 # Reviewed stock lk_a and tee1 digests that Kaeru and Koboreru may be built
 # from, identical to release/lidar-donors.json (a test asserts they match). The
 # value names the firmware the donor came from. A digest that is absent is
@@ -273,6 +289,42 @@ LIDAR_DONORS = {
 }
 LIDAR_DONOR_AREAS = ("lk_a", "tee1")
 LIDAR_DONOR_REPORT = RELEASE_REPOSITORY + "/issues/394"
+# The chain images are built on this machine from the unit's own donors. These
+# public source commits are fetched and checked by commit id, so a moved branch
+# cannot change the bytes that end up in Kaeru or Koboreru.
+LIDAR_CHAIN_SOURCES = {
+    "kaeru": {
+        "url": "https://github.com/TomGrozev/kaeru.git",
+        "commit": "fa5b9f467cf9df227b7f06b0045ed6180249f55e",
+    },
+    "amonet-koboreru": {
+        "url": "https://github.com/TomGrozev/amonet-koboreru.git",
+        "commit": "858e467cd2a182c3027c9de1930992899fdf445a",
+    },
+    "amonet": {
+        "url": "https://github.com/TomGrozev/amonet.git",
+        "commit": "1b94106f2ab0327b99acf1a15cc02617f1d68916",
+    },
+}
+# Kaeru's utils/requirements.txt with every version fixed; liblk has no release
+# tags, so it is pinned to its default-branch head.
+LIDAR_CHAIN_REQUIREMENTS = (
+    "capstone==5.0.6",
+    "pyasn1==0.6.5",
+    "liblk @ git+https://github.com/R0rt1z2/liblk.git@75c8f14f16457b6c53d950d18d1ed7d2a665bed6",
+)
+# Kaeru's Makefile defaults to Debian's arm-linux-gnueabihf- prefix; the pinned
+# Arm GNU Toolchain spells the same interpreter arm-none-linux-gnueabihf-.
+LIDAR_KAERU_CROSS_COMPILE = "arm-none-linux-gnueabihf-"
+LIDAR_CHAIN_HOST_TOOLS = (
+    "git", "make", "python3",
+    LIDAR_KAERU_CROSS_COMPILE + "gcc", LIDAR_KAERU_CROSS_COMPILE + "as",
+    LIDAR_KAERU_CROSS_COMPILE + "ld", LIDAR_KAERU_CROSS_COMPILE + "objcopy",
+    "arm-none-eabi-gcc", "arm-none-eabi-as", "arm-none-eabi-objcopy",
+)
+LIDAR_BROM_PAYLOAD_FILES = ("payload.bin", "stage1.bin")
+LIDAR_BOOTROM_MARKER = "AMONET LIDAR CHAIN WRITTEN"
+USB_READ_TIMEOUT_MS = 10000
 # A stock bootloader refuses `oem kaeru-version`; anything else is indeterminate.
 FASTBOOT_COMMAND_REFUSED = re.compile(
     r"FAIL(?:ED)?[^\n]*?(?:unknown command|not allowed|not supported|unsupported|invalid command|unrecognized|restricted on locked)",
@@ -404,10 +456,14 @@ def prepare_fastboot_tools(
     return str(staged_fastboot)
 
 
-def _run_command(argv: list[str], timeout: float, *, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run_command(argv: list[str], timeout: float, *, check: bool = True,
+                 cwd: "Path | str | None" = None,
+                 stdin: "int | None" = None,
+                 env: "dict[str, str] | None" = None) -> subprocess.CompletedProcess[str]:
     _append_log(f"COMMAND start timeout={timeout:g}: {argv!r}")
     try:
-        result = subprocess.run(argv, text=True, capture_output=True, timeout=timeout)
+        result = subprocess.run(argv, text=True, capture_output=True, timeout=timeout,
+                                cwd=cwd, stdin=stdin, env=env)
     except (OSError, subprocess.TimeoutExpired) as error:
         _append_log(f"COMMAND exception: {type(error).__name__}: {error}")
         raise InstallerError(f"command failed or timed out: {' '.join(argv)}") from error
@@ -1021,6 +1077,198 @@ def _expdb_kaeru_chain_ok(read: Any) -> bool:
     return kaeru is not None and kaeru["name"] == b"kaeru" and kaeru["ext"] == LK_EXT_MAGIC
 
 
+def _require_lidar_pyusb(target: str | None) -> None:
+    """The Lidar chain check reads expdb over USB; refuse before the brick, not in fastboot."""
+    if target != "lidar" or importlib.util.find_spec("usb") is not None:
+        return
+    raise InstallerError(
+        "HOST PREFLIGHT: pyusb is required for the Lidar expdb chain check; install "
+        "python-pyusb (Arch) or python3-usb (Debian) before the brick"
+    )
+
+
+def _select_lidar_fastboot_device(devices: list[Any], serial: str | None) -> Any:
+    """Pick the fastboot USB device bound to ``serial``; refuse an ambiguous set.
+
+    fastboot names a device by its USB iSerialNumber, so the raw USB read must
+    match that string. Falling back to the first enumerated device could read
+    another attached unit.
+    """
+    if serial in (None, "", "auto"):
+        if len(devices) != 1:
+            raise InstallerError(
+                f"expected exactly one Lidar fastboot USB device "
+                f"{LIDAR_FASTBOOT_VID:04x}:{LIDAR_FASTBOOT_PID:04x}, found {len(devices)}; "
+                "pass --fastboot-serial to select the device to read")
+        return devices[0]
+    matched = [device for device in devices
+               if getattr(device, "serial_number", None) == serial]
+    if len(matched) != 1:
+        raise InstallerError(
+            f"no single Lidar fastboot USB device has serial {serial!r} "
+            f"({len(matched)} of {len(devices)} match); refusing to read another device")
+    return matched[0]
+
+
+def _read_lidar_fastboot_range(partition: str, offset: int, length: int,
+                               serial: str | None = None) -> bytes:
+    """Read one bounded Kaeru ``fetch:<partition>:<off>:<len>`` over USB.
+
+    The stock fastboot client has no range argument, and expdb is 10 MiB while
+    Kaeru refuses any fetch above 1 MiB, so the 16-byte prefix is asked for
+    directly on the fastboot USB interface. ``serial`` is the fastboot device
+    selection; the USB interface that answers must match it.
+    """
+    if not 0 < length <= LIDAR_FETCH_MAX:
+        raise InstallerError(f"invalid fastboot fetch length: {length}")
+    try:
+        import usb.core
+        import usb.util
+    except ImportError as error:
+        raise InstallerError(
+            "pyusb is required for the Lidar expdb chain check; install "
+            "python-pyusb (Arch) or python3-usb (Debian)"
+        ) from error
+    try:
+        found = list(usb.core.find(find_all=True, idVendor=LIDAR_FASTBOOT_VID,
+                                   idProduct=LIDAR_FASTBOOT_PID) or ())
+    except usb.core.USBError as error:
+        raise InstallerError(f"cannot enumerate fastboot USB devices: {error}") from error
+    try:
+        device = _select_lidar_fastboot_device(found, serial)
+    except (usb.core.USBError, ValueError) as error:
+        raise InstallerError(f"cannot read a fastboot USB serial: {error}") from error
+    interface = None
+    claimed = False
+    data = bytearray()
+    try:
+        try:
+            configuration = device.get_active_configuration()
+        except usb.core.USBError:
+            device.set_configuration()
+            configuration = device.get_active_configuration()
+        interface = configuration[(0, 0)]
+
+        def bulk_endpoint(direction: int):
+            return usb.util.find_descriptor(
+                interface, custom_match=lambda endpoint: (
+                    usb.util.endpoint_direction(endpoint.bEndpointAddress) == direction
+                    and usb.util.endpoint_type(endpoint.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK))
+
+        endpoint_out = bulk_endpoint(usb.util.ENDPOINT_OUT)
+        endpoint_in = bulk_endpoint(usb.util.ENDPOINT_IN)
+        if endpoint_out is None or endpoint_in is None:
+            raise InstallerError("fastboot USB interface has no bulk endpoints")
+        usb.util.claim_interface(device, interface.bInterfaceNumber)
+        claimed = True
+
+        def read_reply() -> bytes:
+            while True:
+                reply = bytes(endpoint_in.read(64, timeout=USB_READ_TIMEOUT_MS))
+                if reply[:4] == b"INFO":
+                    continue
+                if reply[:4] == b"FAIL":
+                    raise InstallerError(
+                        f"usb fetch {partition} failed: "
+                        f"{reply[4:].decode('ascii', 'replace')}")
+                return reply
+
+        command = f"fetch:{partition}:0x{offset:08x}:0x{length:08x}"
+        endpoint_out.write(command.encode("ascii"))
+        header = read_reply()
+        if header[:4] != b"DATA" or len(header) != 12:
+            raise InstallerError(f"usb fetch {partition}: expected DATA header, got {header!r}")
+        while len(data) < length:
+            chunk = endpoint_in.read(min(64 * 1024, length - len(data)),
+                                     timeout=USB_READ_TIMEOUT_MS)
+            if not chunk:
+                raise InstallerError(
+                    f"usb fetch {partition}: stream ended at {len(data)} of {length} bytes")
+            data += bytes(chunk)
+        if read_reply()[:4] != b"OKAY":
+            raise InstallerError(f"usb fetch {partition}: expected OKAY")
+    except usb.core.USBError as error:
+        raise InstallerError(f"usb fetch {partition} failed: {error}") from error
+    finally:
+        if claimed and interface is not None:
+            usb.util.release_interface(device, interface.bInterfaceNumber)
+        usb.util.dispose_resources(device)
+    return bytes(data)
+
+
+def _require_chain_file(path: Path, label: str) -> None:
+    _safe_regular(path)
+    if path.stat().st_size <= 0:
+        raise InstallerError(f"Lidar chain {label} is empty: {path}")
+
+
+def validate_lidar_chain_tools(chain_dir: Path | str) -> Path:
+    """Check the BROM tools before the backup reads the unit.
+
+    The chain images cannot exist yet on the build route: they are patched from
+    the backup's donors. The writer and BROM tool are independent of those.
+    """
+    chain_dir = Path(chain_dir)
+    if not chain_dir.is_dir():
+        raise InstallerError(f"Lidar chain directory is missing: {chain_dir}")
+    _require_chain_file(chain_dir / "modules" / "lidar_chain.py", "modules/lidar_chain.py")
+    # The pre-write backup and drill read and rewrite the boot-chain areas
+    # through this tool, so it is part of the chain directory contract too.
+    _require_chain_file(chain_dir / "modules" / "lidar_brom.py", "modules/lidar_brom.py")
+    _require_chain_file(
+        chain_dir / "brom-payload" / "build" / "mt8167" / "payload.bin",
+        "brom-payload/build/mt8167/payload.bin")
+    return chain_dir
+
+
+def validate_lidar_chain(chain_dir: Path | str) -> Path:
+    """Check the chain directory before the BROM flow starts.
+
+    The three images must be non-empty regular files, the preloader must be the
+    pinned 2019 build, and the amonet writers (chain and BROM backup), their
+    BROM payload must be present, so a missing input fails before the first
+    device write.
+    """
+    chain_dir = validate_lidar_chain_tools(chain_dir)
+    for name in LIDAR_CHAIN_FILES:
+        _require_chain_file(chain_dir / name, name)
+    digest = _sha256(chain_dir / "preloader.img")
+    if digest != LIDAR_PRELOADER_SHA256:
+        raise InstallerError(
+            "Lidar preloader.img sha256 {} is not the pinned 2019 build {}".format(
+                digest, LIDAR_PRELOADER_SHA256))
+    return chain_dir
+
+
+def lidar_brom_present() -> bool:
+    """True when the MT8167 BROM download interface is on USB."""
+    try:
+        import usb.core
+    except ImportError as error:
+        raise InstallerError(
+            "pyusb is required to detect the MT8167 BROM; install python-pyusb (Arch) "
+            "or python3-usb (Debian)"
+        ) from error
+    found = list(usb.core.find(find_all=True, idVendor=LIDAR_BROM_VID,
+                               idProduct=LIDAR_BROM_PID) or ())
+    return bool(found)
+
+
+def lidar_bootchain_required(fastboot_bin: str, fastboot_serial: str) -> bool:
+    """Whether this Lidar unit still needs the stock boot-chain preparation.
+
+    A BROM interface means a stock unit. A fastboot device is asked for its
+    Kaeru identity: a stock bootloader refuses the command, a converted unit
+    answers OKAY. Ambiguous or unreadable identities fail closed in
+    ``identify_kaeru`` rather than guessing.
+    """
+    devices = fastboot_devices(fastboot_bin)
+    if not devices:
+        return lidar_brom_present()
+    serial = select_fastboot_serial(fastboot_bin, fastboot_serial)
+    return identify_kaeru(fastboot_bin, serial) is None
+
+
 # --- Lidar boot-chain backup and restore drill -------------------------------
 # The gate order is identify, back up, prove a restore, confirm the stock boot,
 # then write. The backup's file names and manifest schema keep the stock lk_a
@@ -1409,6 +1657,272 @@ def lidar_backup_and_drill(chain_dir: Path | str, backup_dir: Path | str, *,
                 timeout=timeout)
     lidar_stock_boot_gate(backup_dir / LIDAR_STOCK_BOOT_REPORT, prompt=prompt)
     return manifest_path
+
+
+def default_lidar_chain_dir(state_root: Path | str, install_id: str) -> Path:
+    """Host-side chain directory for this install ID; never inside the checkout."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", install_id):
+        raise InstallerError("unsafe install id")
+    return Path(state_root) / "lidar-chain" / install_id
+
+
+def require_lidar_chain_toolchain() -> None:
+    """Refuse before cloning anything when the chain build's host tools are absent."""
+    missing = [name for name in LIDAR_CHAIN_HOST_TOOLS if shutil.which(name) is None]
+    if not missing:
+        return
+    raise InstallerError(
+        "HOST PREFLIGHT: building the Lidar chain needs the Arm GNU Toolchain "
+        "15.2.Rel1 (x86_64) with both the arm-none-linux-gnueabihf- and "
+        "arm-none-eabi- programs on PATH, plus git, make and python3 with venv "
+        "and pip. Missing: " + ", ".join(missing)
+        + ". Add the toolchain to PATH and rerun.")
+
+
+def _fetch_lidar_source(name: str, destination: Path, *, timeout: float = 600) -> Path:
+    """Fetch one pinned chain source and check that HEAD is the pinned commit."""
+    spec = LIDAR_CHAIN_SOURCES[name]
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    _run_command(["git", "init", "--quiet", str(destination)], 60)
+    _run_command(["git", "-C", str(destination), "remote", "add", "origin", spec["url"]], 60)
+    shallow = _run_command(
+        ["git", "-C", str(destination), "fetch", "--quiet", "--depth", "1", "origin",
+         spec["commit"]], timeout, check=False)
+    if shallow.returncode != 0:
+        # Not every server serves an arbitrary commit shallowly; fetch the refs.
+        _run_command(["git", "-C", str(destination), "fetch", "--quiet", "origin"], timeout)
+    _run_command(["git", "-C", str(destination), "checkout", "--quiet", "--detach",
+                  spec["commit"]], 60)
+    head = _run_command(["git", "-C", str(destination), "rev-parse", "HEAD"],
+                        60).stdout.strip()
+    if head != spec["commit"]:
+        raise InstallerError(
+            f"pinned {name} source checked out {head}, expected {spec['commit']}")
+    return destination
+
+
+def lidar_chain_venv(build_root: Path, *, timeout: float = 1200) -> Path:
+    """A private venv with Kaeru's and Koboreru's pinned Python packages."""
+    venv = build_root / "venv"
+    wanted = "\n".join(LIDAR_CHAIN_REQUIREMENTS) + "\n"
+    receipt = venv / "libreecho-requirements.txt"
+    if ((venv / "bin" / "python").is_file() and receipt.is_file()
+            and receipt.read_text(encoding="utf-8") == wanted):
+        return venv
+    if venv.exists():
+        shutil.rmtree(venv)
+    try:
+        _run_command([sys.executable, "-m", "venv", str(venv)], 300)
+    except InstallerError as error:
+        raise InstallerError(
+            "HOST PREFLIGHT: python3 cannot create a virtualenv for the Lidar "
+            "chain helpers; install python3-venv and pip") from error
+    requirements = build_root / "requirements.txt"
+    requirements.write_text(wanted, encoding="utf-8")
+    _run_command([str(venv / "bin" / "python"), "-m", "pip", "install",
+                  "--disable-pip-version-check", "--requirement",
+                  str(requirements)], timeout)
+    receipt.write_text(wanted, encoding="utf-8")
+    return venv
+
+
+def lidar_prepare_chain_tools(chain_dir: Path | str, *, timeout: float = 1800) -> Path:
+    """Fetch the pinned amonet tree and build the BROM tools before the backup.
+
+    The backup reads the unit through ``modules/lidar_brom.py``, so these tools
+    must exist before the donors are available. The Kaeru and Koboreru images
+    are built later, from those donors.
+    """
+    require_lidar_chain_toolchain()
+    chain_dir = require_backup_outside_checkout(chain_dir)
+    build_root = chain_dir / "build"
+    if build_root.exists():
+        shutil.rmtree(build_root)
+    build_root.mkdir(parents=True)
+    amonet = _fetch_lidar_source("amonet", build_root / "amonet", timeout=timeout)
+    _run_command(["git", "-C", str(amonet), "submodule", "update", "--init",
+                  "--depth", "1", "idmetool"], timeout)
+    _run_command(["make", "-C", str(amonet / "brom-payload"), "SOC=mt8167"],
+                 timeout, env=dict(os.environ))
+    modules = chain_dir / "modules"
+    modules.mkdir(parents=True, exist_ok=True)
+    for source in sorted((amonet / "modules").glob("*.py")):
+        shutil.copyfile(source, modules / source.name)
+    writer = amonet / "bootrom-step.sh"
+    if not writer.is_file():
+        raise InstallerError(f"pinned amonet tree has no {writer.name}")
+    shutil.copyfile(writer, chain_dir / writer.name)
+    built = amonet / "brom-payload" / "build" / "mt8167"
+    destination = chain_dir / "brom-payload" / "build" / "mt8167"
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in LIDAR_BROM_PAYLOAD_FILES:
+        source = built / name
+        if not source.is_file():
+            raise InstallerError(
+                f"amonet payload build produced no {name}; the pinned tree or the "
+                "arm-none-eabi toolchain is incomplete")
+        shutil.copyfile(source, destination / name)
+    print(f"CHAIN BUILD: amonet BROM tools staged from pinned commit "
+          f"{LIDAR_CHAIN_SOURCES['amonet']['commit']}.", flush=True)
+    return chain_dir
+
+
+def lidar_build_chain_images(chain_dir: Path | str, backup_dir: Path | str, *,
+                             timeout: float = 1800) -> Path:
+    """Patch Kaeru and Koboreru from the unit's own backup, then stage the preloader.
+
+    The reviewed donor check is ``lidar_verify_backup``; an unreviewed lk_a or
+    tee1 is refused before either build starts, exactly as on the lab path.
+    """
+    require_lidar_chain_toolchain()
+    chain_dir = require_backup_outside_checkout(chain_dir)
+    backup_dir = Path(backup_dir)
+    records = lidar_verify_backup(backup_dir, backup_dir / LIDAR_BACKUP_MANIFEST)
+    build_root = chain_dir / "build"
+    if not build_root.is_dir():
+        raise InstallerError(
+            f"the chain tools were not staged in {chain_dir}; run the chain "
+            "preparation before building the images")
+    env = dict(os.environ)
+    venv = lidar_chain_venv(build_root, timeout=timeout)
+    env["PATH"] = str(venv / "bin") + os.pathsep + env.get("PATH", "")
+    kaeru = _fetch_lidar_source("kaeru", build_root / "kaeru", timeout=timeout)
+    koboreru = _fetch_lidar_source("amonet-koboreru", build_root / "amonet-koboreru",
+                                   timeout=timeout)
+
+    lk_a = backup_dir / records["lk_a"]["file"]
+    print(f"CHAIN BUILD: patching Kaeru from this unit's lk_a "
+          f"sha256:{records['lk_a']['sha256']}.", flush=True)
+    _run_command(["bash", "build.sh", "lidar", str(lk_a)], timeout, cwd=kaeru,
+                 env=dict(env, CROSS_COMPILE=LIDAR_KAERU_CROSS_COMPILE))
+    built_kaeru = kaeru / "lidar-kaeru.bin"
+    if not built_kaeru.is_file():
+        raise InstallerError("Kaeru's build.sh produced no lidar-kaeru.bin")
+    shutil.copyfile(built_kaeru, chain_dir / "lidar-kaeru.bin")
+
+    tees = koboreru / "tees"
+    tees.mkdir(exist_ok=True)
+    shutil.copyfile(backup_dir / records["tee1"]["file"], tees / "tee_lidar.img")
+    print(f"CHAIN BUILD: patching Koboreru from this unit's tee1 "
+          f"sha256:{records['tee1']['sha256']}.", flush=True)
+    _run_command(["bash", "build.sh", "lidar"], timeout, cwd=koboreru, env=env)
+    built_tee = koboreru / "tee-payload-lidar.img"
+    if not built_tee.is_file():
+        raise InstallerError("Koboreru's build.sh produced no tee-payload-lidar.img")
+    shutil.copyfile(built_tee, chain_dir / "tee-payload.bin")
+
+    lidar_require_pinned_preloader(backup_dir, records)
+    shutil.copyfile(backup_dir / records["boot0"]["file"], chain_dir / "preloader.img")
+    print("CHAIN BUILD: Kaeru, Koboreru and the unit's 2019 preloader staged in "
+          f"{chain_dir}.", flush=True)
+    return chain_dir
+
+
+def run_lidar_bootrom_step(chain_dir: Path | str, *, timeout: float = 1200) -> None:
+    """Run the chain writer from its directory and check its final result.
+
+    The writer owns the exact write order (expdb, tee1, BOOT0 area 1 with sector
+    0 last) and its own readback verification. It prints the final marker only
+    after all of that; anything else means the chain is incomplete.
+    """
+    chain_dir = Path(chain_dir)
+    writer = chain_dir / "modules" / "lidar_chain.py"
+    _safe_regular(writer)
+    require_host_commands("python3")
+    print(
+        "BOOTCHAIN STAGE: put the unit into MT8167 BROM download mode "
+        "(hold the Action button and apply power), then keep it connected.",
+        flush=True,
+    )
+    if sys.stdin.isatty():
+        input("Press Enter once the unit is in BROM... ")
+    command = [
+        "python3", str(writer),
+        "--preloader", str(chain_dir / "preloader.img"),
+        "--kaeru", str(chain_dir / "lidar-kaeru.bin"),
+        "--tee", str(chain_dir / "tee-payload.bin"),
+        "--yes",
+    ]
+    result = _run_command(command, timeout, cwd=chain_dir, stdin=subprocess.DEVNULL)
+    output = result.stdout + "\n" + result.stderr
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines or lines[-1] != LIDAR_BOOTROM_MARKER:
+        raise InstallerError(
+            f"lidar_chain.py did not finish with {LIDAR_BOOTROM_MARKER!r}; "
+            "the boot chain is incomplete and nothing else will be written"
+        )
+
+
+def install_lidar_chain(
+    chain_dir: Path | str,
+    *,
+    fastboot_bin: str,
+    fastboot_serial: str,
+    fastboot_timeout: float,
+    bootrom_timeout: float = 1200,
+) -> str:
+    """Check the owner-built chain, run its BROM flow, require Kaeru LIDAR."""
+    chain_dir = validate_lidar_chain(chain_dir)
+    run_lidar_bootrom_step(chain_dir, timeout=bootrom_timeout)
+    print("BOOTCHAIN STAGE: chain installed; waiting for Kaeru fastboot.", flush=True)
+    serial = wait_for_fastboot_serial(
+        fastboot_bin, fastboot_serial, fastboot_timeout,
+        notice="BOOTCHAIN STAGE: waiting for the Kaeru fastboot USB device.",
+    )
+    verify_fastboot_product(fastboot_bin, serial, "lidar")
+    return serial
+
+
+def check_expdb_chain_generation(prefix: bytes | None) -> str:
+    """Return the chain generation for expdb[0:16], or refuse the write."""
+    if prefix is None or len(prefix) < EXPDB_PREFIX_BYTES:
+        got = 0 if prefix is None else len(prefix)
+        raise InstallerError(
+            f"expdb[0:{EXPDB_PREFIX_BYTES}] is unreadable (got {got} bytes); "
+            "refusing to write flash"
+        )
+    if prefix.startswith(FASTBOOT_PLEASE):
+        raise InstallerError(
+            "expdb begins with FASTBOOT_PLEASE: the boot chain is already broken; "
+            "refusing to write flash"
+        )
+    if prefix[:len(MTK_IMAGE_MAGIC)] != MTK_IMAGE_MAGIC:
+        raise InstallerError(
+            f"expdb[0:{len(MTK_IMAGE_MAGIC)}] is {prefix[:len(MTK_IMAGE_MAGIC)].hex()}, "
+            f"expected MTK magic {MTK_IMAGE_MAGIC.hex()} (amonet v2.0.0 Kaeru "
+            "payload); refusing to write flash"
+        )
+    return KAERU_CHAIN_GENERATION
+
+
+def require_lidar_expdb_generation(fastboot_bin: str, serial: str) -> str:
+    """Establish the Lidar chain generation before a flash write."""
+    _append_log("EXPDB GUARD: reading expdb[0:16] before a flash write")
+    probe = _run_command([fastboot_bin, "-s", serial, "oem", "fetch-enable"], 20, check=False)
+    if probe.returncode != 0:
+        raise InstallerError(
+            "cannot enable Kaeru fetch for the expdb chain check; refusing to write flash"
+        )
+    generation = check_expdb_chain_generation(
+        _read_lidar_fastboot_range("expdb", 0, EXPDB_PREFIX_BYTES, serial))
+    print(f"FASTBOOT STAGE: expdb[0:{EXPDB_PREFIX_BYTES}] is {generation}; "
+          "chain generation verified before write.", flush=True)
+    return generation
+
+
+def _require_flash_chain(fastboot_bin: str, serial: str, target: str | None) -> None:
+    """The Lidar chain check runs before every flash write; others are unchanged."""
+    if target == "lidar":
+        require_lidar_expdb_generation(fastboot_bin, serial)
+
+
+def _flash_fastboot_partition(fastboot_bin: str, serial: str, partition: str,
+                              image: Any, timeout: float, target: str | None = None) -> None:
+    _require_flash_chain(fastboot_bin, serial, target)
+    _run_command([fastboot_bin, "-s", serial, "flash", partition, str(image)], timeout)
+
 
 def _adb_expdb_node(adb_bin: str, serial: str) -> str | None:
     """Resolve the expdb block node from sysfs PARTNAME; exactly one match or None."""
@@ -1819,6 +2333,7 @@ def _userdata_ext4_features(mke2fs: Path, scratch: Path, timeout: float) -> str:
 def format_userdata_in_fastboot(fastboot_bin: str, serial: str, timeout: float,
                                 target: str | None = None) -> None:
     """Build and flash a compatible sparse ext4 filesystem to userdata."""
+    _require_flash_chain(fastboot_bin, serial, target)
     print("FASTBOOT STAGE: validating target product and partition geometry.", flush=True)
     detected = verify_fastboot_product(fastboot_bin, serial)
     partition_size = _fastboot_partition_size(fastboot_bin, serial, "userdata")
@@ -2813,6 +3328,8 @@ def one_shot(
     open_browser: bool = True,
     execute_hardware: bool = False,
     install_host_deps: bool = False,
+    lidar_backup_dir: Path | str | None = None,
+    build_lidar_chain: bool = False,
     emulator_root: Path | str | None = None,
     emulator_kernel: Path | str | None = None,
     emulator_initramfs: Path | str | None = None,
@@ -2870,6 +3387,7 @@ def one_shot(
             target = verify_fastboot_product(fastboot_bin, select_fastboot_serial(fastboot_bin, fastboot_serial))
         if target not in TARGET_INDEX:
             raise InstallerError("unknown target")
+        _require_lidar_pyusb(target)
         if release_dir is None:
             release_dir = download_release(release_tag, release_repository, download_root, target)
         else:
@@ -2936,6 +3454,35 @@ def one_shot(
             adb_bin = str(emulator_root / "mock-adb")
             _run_command([str(tool)], brick_timeout)
         else:
+            if target == "lidar" and lidar_bootchain_required(fastboot_bin, fastboot_serial):
+                # A stock Lidar has no fastboot path to Kaeru; the chain's BROM
+                # flow is the only way in. The chain is built here from this
+                # unit's own lk_a and tee1 after the backup.
+                if not build_lidar_chain:
+                    raise InstallerError(
+                        "this Lidar unit is still on the stock boot chain; pass "
+                        "--build-lidar-chain to build Kaeru, Koboreru and the "
+                        "preloader here from this unit's own stock lk_a and tee1. "
+                        "A unit already on Kaeru needs no option."
+                    )
+                # Backup and restore drill come before the chain writer's first
+                # write; the same gate order as the lab flow. The backup holds
+                # this unit's own stock lk_a/tee1 donors and stays on the host.
+                backup_root = (Path(lidar_backup_dir) if lidar_backup_dir is not None
+                               else default_lidar_backup_dir(state_root, install_id))
+                # The BROM tools must exist before the backup reads the unit;
+                # the images are patched from that backup afterwards.
+                chain_dir = default_lidar_chain_dir(state_root, install_id)
+                lidar_prepare_chain_tools(chain_dir)
+                validate_lidar_chain_tools(chain_dir)
+                lidar_backup_and_drill(chain_dir, backup_root)
+                lidar_build_chain_images(chain_dir, backup_root)
+                validate_lidar_chain(chain_dir)
+                install_lidar_chain(
+                    chain_dir,
+                    fastboot_bin=fastboot_bin, fastboot_serial=fastboot_serial,
+                    fastboot_timeout=fastboot_timeout,
+                )
             serial = select_fastboot_serial(fastboot_bin, fastboot_serial)
             verify_fastboot_product(fastboot_bin, serial, target, target_override)
             plan = plan_fastbrick(fastboot_bin, serial, target, amonet_zip, cache_root)
@@ -2994,7 +3541,8 @@ def one_shot(
         _write_state(state_path, {"phase": "FASTBOOT_READY", "release": release_tag, "bundle_sha256": bundle_sha})
         for slot in selected:
             print(f"FASTBOOT STAGE: flashing verified boot payload to boot_{slot}.", flush=True)
-            _run_command([fastboot_bin, "-s", serial, "flash", f"boot_{slot}", str(boot)], fastboot_timeout)
+            _flash_fastboot_partition(fastboot_bin, serial, f"boot_{slot}", boot,
+                                      fastboot_timeout, target)
         _write_state(state_path, {"phase": "BOOT_WRITTEN", "release": release_tag, "bundle_sha256": bundle_sha})
         print("FASTBOOT STAGE: rebooting into the installed LibreEcho boot image.", flush=True)
         reboot_to_installed_system(fastboot_bin, serial, fastboot_timeout)
@@ -3300,7 +3848,8 @@ def continue_one_shot(
             _write_state(state_path, {"phase": "FASTBOOT_READY", "release": release, "bundle_sha256": state["bundle_sha256"]})
             for slot in selected:
                 print(f"FASTBOOT STAGE: flashing verified boot payload to boot_{slot}.", flush=True)
-                _run_command([fastboot_bin, "-s", serial, "flash", f"boot_{slot}", str(boot)], fastboot_timeout)
+                _flash_fastboot_partition(fastboot_bin, serial, f"boot_{slot}", boot,
+                                          fastboot_timeout, saved_target)
             _write_state(state_path, {"phase": "BOOT_WRITTEN", "release": release, "bundle_sha256": state["bundle_sha256"]})
             print("FASTBOOT STAGE: rebooting into the installed LibreEcho boot image.", flush=True)
             reboot_to_installed_system(fastboot_bin, serial, fastboot_timeout)
@@ -4109,6 +4658,10 @@ def main() -> None:
     parser.add_argument("--download-root", type=Path, default=Path.home() / ".cache/libreecho-installer/downloads")
     parser.add_argument("--amonet-zip", type=Path, help="pinned Amonet ZIP (required only for locked devices)")
     parser.add_argument(
+        "--build-lidar-chain", action="store_true",
+        help=("build the Lidar chain on this machine from the unit's own lk_a and "
+              "tee1 after the backup"))
+    parser.add_argument(
         "--lidar-backup-dir", type=Path,
         help=("host directory for the Lidar boot-chain backup and drill reports "
               "(default: <state-root>/lidar-backup/<install-id>; must be outside the checkout)"))
@@ -4204,6 +4757,7 @@ def main() -> None:
                         result = one_shot(
                             args.release_dir, args.amonet_zip,
                             lidar_backup_dir=args.lidar_backup_dir,
+                            build_lidar_chain=args.build_lidar_chain,
                             release_repository=args.release_repository, download_root=args.download_root,
                             cache_root=args.cache_root,
                             state_root=args.state_root, install_id=args.install_id,
