@@ -722,6 +722,266 @@ class LidarChainInstallerTests(unittest.TestCase):
                          "libreecho-biscuit-v1.2.3")
         self.assertNotIn("lidar", INSTALLER.AMONET_PINS)
 
+class LidarDonorTableTests(unittest.TestCase):
+    """release/lidar-donors.json is the reviewed donor allowlist, embedded in the installer."""
+
+    def test_table_matches_the_installer_and_names_each_firmware(self) -> None:
+        table = json.loads((ROOT / "release/lidar-donors.json").read_text(encoding="utf-8"))
+        self.assertEqual(table["schema"], "libreecho-lidar-donors-v1")
+        self.assertTrue(table["report"].startswith("https://"))
+        self.assertEqual(set(table["donors"]), set(INSTALLER.LIDAR_DONOR_AREAS))
+        embedded = {area: {entry["sha256"]: entry["firmware"] for entry in entries}
+                    for area, entries in table["donors"].items()}
+        self.assertEqual(embedded, INSTALLER.LIDAR_DONORS)
+        for area, entries in embedded.items():
+            self.assertTrue(entries, f"{area} has no reviewed donor")
+            for digest, firmware in entries.items():
+                self.assertRegex(digest, r"^[0-9a-f]{64}$")
+                self.assertTrue(firmware.strip(), f"{area} {digest} names no firmware")
+
+    def test_unknown_donor_refusal_names_the_report_path(self) -> None:
+        records = {area: {"sha256": "0" * 64} for area in INSTALLER.LIDAR_DONOR_AREAS}
+        with self.assertRaisesRegex(INSTALLER.InstallerError,
+                                    "not a reviewed build.*lh.*report|not a reviewed build"):
+            INSTALLER.lidar_require_reviewed_donors(records)
+        with self.assertRaises(INSTALLER.InstallerError) as caught:
+            INSTALLER.lidar_require_reviewed_donors(records)
+        self.assertIn(INSTALLER.LIDAR_DONOR_REPORT, str(caught.exception))
+
+
+class LidarBackupDrillTests(unittest.TestCase):
+    """The stock-unit gate: backup with a manifest, a restore drill, and the order.
+
+    The BROM tool is faked in memory: reads return the recorded area, writes
+    splice the bytes in, so a drill has to read back exactly what the backup
+    holds. boot1 must never be written.
+    """
+
+    IDENTITY = {"hwcode": 0x8167, "flash_bytes": INSTALLER.LIDAR_FLASH_BYTES,
+                "boot_area_bytes": INSTALLER.LIDAR_BOOT_AREA_BYTES,
+                "sector_bytes": 512}
+
+    class _Brom:
+        def __init__(self):
+            self.areas = {name: bytes([index + 1]) * size
+                          for index, (name, size) in enumerate(INSTALLER.LIDAR_BACKUP_SET)}
+            self.writes: list[tuple[str, int, int]] = []
+            self.reads: list[str] = []
+            self.flaky: str | None = None
+            self.mismatch: str | None = None
+            self._served: dict[str, int] = {}
+
+        def read(self, chain_dir, name, size, *, timeout=0):
+            self.reads.append(name)
+            self._served[name] = self._served.get(name, 0) + 1
+            data = self.areas[name]
+            if self.flaky == name and self._served[name] == 2:
+                return bytes([data[0] ^ 0xFF]) + data[1:]
+            if self.mismatch == name and any(written == name for written, _, _ in self.writes):
+                return bytes([data[0] ^ 0xFF]) + data[1:]
+            return data[:size]
+
+        def write(self, chain_dir, name, offset, data, *, timeout=0):
+            if name in INSTALLER.LIDAR_NEVER_WRITE:
+                raise AssertionError(f"{name} must never be written")
+            area = bytearray(self.areas[name])
+            area[offset:offset + len(data)] = data
+            self.areas[name] = bytes(area)
+            self.writes.append((name, offset, len(data)))
+
+    def _patch(self, stack, brom):
+        stack.enter_context(mock.patch.object(INSTALLER, "require_host_commands"))
+        stack.enter_context(mock.patch.object(INSTALLER, "lidar_brom_identity",
+                                              return_value=dict(self.IDENTITY)))
+        stack.enter_context(mock.patch.object(INSTALLER, "lidar_brom_read", side_effect=brom.read))
+        stack.enter_context(mock.patch.object(INSTALLER, "lidar_brom_write", side_effect=brom.write))
+        # The synthetic areas are not real stock builds; allowlist their
+        # digests so these tests exercise the accepted path. The shipped table
+        # and the refusal are covered below.
+        stack.enter_context(mock.patch.object(
+            INSTALLER, "LIDAR_DONORS",
+            {area: {hashlib.sha256(brom.areas[area]).hexdigest(): "test firmware"}
+             for area in INSTALLER.LIDAR_DONOR_AREAS}))
+
+    def test_backup_writes_a_manifest_and_the_drill_restores_every_area(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup = root / "backup"
+            brom = self._Brom()
+            with contextlib.ExitStack() as stack:
+                self._patch(stack, brom)
+                manifest = INSTALLER.lidar_backup(root / "chain", backup)
+                records = INSTALLER.lidar_verify_backup(backup, manifest)
+                report_path = INSTALLER.lidar_drill(
+                    root / "chain", backup, manifest, backup / "drill-report.json")
+            self.assertEqual(set(records), {name for name, _ in INSTALLER.LIDAR_BACKUP_SET})
+            manifest_json = json.loads(manifest.read_text())
+            self.assertEqual(manifest_json["schema"], "libreecho-lidar-lab-backup-v1")
+            self.assertEqual(manifest_json["device"], {
+                "hwcode": "0x8167", "flash_bytes": INSTALLER.LIDAR_FLASH_BYTES,
+                "boot_area_bytes": INSTALLER.LIDAR_BOOT_AREA_BYTES})
+            sizes = dict(INSTALLER.LIDAR_BACKUP_SET)
+            for name, record in records.items():
+                self.assertEqual(record["size"], sizes[name])
+                self.assertEqual(record["sha256"],
+                                 hashlib.sha256((backup / record["file"]).read_bytes()).hexdigest())
+            self.assertEqual(
+                [(name, offset) for name, offset, _ in brom.writes],
+                [("gpt", 0), ("gpt_backup", 0), ("expdb", 0), ("tee1", 0),
+                 ("boot0", INSTALLER.LIDAR_SECTOR_BYTES), ("boot0", 0)])
+            report = json.loads(report_path.read_text())
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["boot1"], "verified-unchanged")
+            self.assertNotIn("boot1", {name for name, _, _ in brom.writes})
+
+    def test_unreviewed_donor_is_refused_before_any_write(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            brom = self._Brom()
+            with contextlib.ExitStack() as stack:
+                self._patch(stack, brom)
+                # Empty allowlist: either area's digest is enough to refuse.
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "LIDAR_DONORS",
+                    {area: {} for area in INSTALLER.LIDAR_DONOR_AREAS}))
+                with self.assertRaisesRegex(INSTALLER.InstallerError,
+                                            "not a reviewed build"):
+                    INSTALLER.lidar_backup(root / "chain", root / "backup")
+            self.assertEqual(brom.writes, [])
+            self.assertFalse((root / "backup" / "backup-manifest.json").exists())
+
+    def test_reused_backup_with_an_unreviewed_donor_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup = root / "backup"
+            brom = self._Brom()
+            with contextlib.ExitStack() as stack:
+                self._patch(stack, brom)
+                manifest = INSTALLER.lidar_backup(root / "chain", backup)
+            with mock.patch.object(INSTALLER, "LIDAR_DONORS",
+                                   {area: {} for area in INSTALLER.LIDAR_DONOR_AREAS}), \
+                 self.assertRaisesRegex(INSTALLER.InstallerError, "not a reviewed build"):
+                INSTALLER.lidar_verify_backup(backup, manifest)
+
+    def test_missing_or_mismatched_backup_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup = root / "backup"
+            brom = self._Brom()
+            with contextlib.ExitStack() as stack:
+                self._patch(stack, brom)
+                manifest = INSTALLER.lidar_backup(root / "chain", backup)
+            (backup / "tee1.bin").unlink()
+            with self.assertRaisesRegex(INSTALLER.InstallerError, "not usable"):
+                INSTALLER.lidar_verify_backup(backup, manifest)
+            (backup / "tee1.bin").write_bytes(b"\0" * dict(INSTALLER.LIDAR_BACKUP_SET)["tee1"])
+            with self.assertRaisesRegex(INSTALLER.InstallerError, "manifest pins"):
+                INSTALLER.lidar_verify_backup(backup, manifest)
+            with self.assertRaisesRegex(INSTALLER.InstallerError, "not usable"):
+                INSTALLER.lidar_drill(root / "chain", backup, manifest,
+                                      backup / "drill-report.json")
+
+    def test_drill_refuses_a_readback_mismatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup = root / "backup"
+            brom = self._Brom()
+            with contextlib.ExitStack() as stack:
+                self._patch(stack, brom)
+                manifest = INSTALLER.lidar_backup(root / "chain", backup)
+                brom.mismatch = "tee1"
+                with self.assertRaisesRegex(INSTALLER.InstallerError,
+                                            "drill tee1: readback does not match"):
+                    INSTALLER.lidar_drill(root / "chain", backup, manifest,
+                                          backup / "drill-report.json")
+            self.assertFalse((backup / "drill-report.json").exists())
+
+    def test_backup_refuses_a_flaky_second_read_and_kaeru_expdb(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            brom = self._Brom()
+            with contextlib.ExitStack() as stack:
+                self._patch(stack, brom)
+                brom.flaky = "lk_a"
+                with self.assertRaisesRegex(INSTALLER.InstallerError, "not trustworthy"):
+                    INSTALLER.lidar_backup(root / "chain", root / "backup")
+                brom.flaky = None
+                brom.areas["expdb"] = INSTALLER.LIDAR_KAERU_EXPDB_MAGIC + bytes(
+                    dict(INSTALLER.LIDAR_BACKUP_SET)["expdb"] - 4)
+                with self.assertRaisesRegex(INSTALLER.InstallerError, "already runs Kaeru"):
+                    INSTALLER.lidar_backup(root / "chain", root / "backup2")
+
+    def test_existing_manifest_is_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with contextlib.ExitStack() as stack:
+                brom = self._Brom()
+                self._patch(stack, brom)
+                manifest = INSTALLER.lidar_backup(root / "chain", root / "backup")
+            with self.assertRaisesRegex(INSTALLER.InstallerError, "never overwritten"):
+                INSTALLER.lidar_backup(root / "chain", root / "backup")
+
+    def test_gate_checks_the_preloader_before_the_drill(self):
+        order: list[str] = []
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with mock.patch.object(INSTALLER, "require_backup_outside_checkout",
+                                   side_effect=lambda path: Path(path)), \
+                 mock.patch.object(INSTALLER, "lidar_brom_identity"), \
+                 mock.patch.object(INSTALLER, "lidar_backup",
+                                   side_effect=lambda *a, **k: order.append("backup") or
+                                   root / "backup-manifest.json"), \
+                 mock.patch.object(INSTALLER, "lidar_verify_backup",
+                                   side_effect=lambda *a, **k: order.append("verify") or {}), \
+                 mock.patch.object(INSTALLER, "lidar_require_pinned_preloader",
+                                   side_effect=lambda *a, **k: order.append("preloader")), \
+                 mock.patch.object(INSTALLER, "lidar_drill",
+                                   side_effect=lambda *a, **k: order.append("drill")), \
+                 mock.patch.object(INSTALLER, "lidar_stock_boot_gate",
+                                   side_effect=lambda *a, **k: order.append("stock-boot")), \
+                 mock.patch("builtins.input", return_value=""):
+                INSTALLER.lidar_backup_and_drill(root / "chain", root / "backup",
+                                                 prompt=lambda _: "stock-boot-ok")
+        self.assertEqual(order, ["backup", "verify", "preloader", "drill", "stock-boot"])
+
+    def test_a_foreign_preloader_is_refused_before_the_drill(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup = root / "backup"
+            brom = self._Brom()
+            with contextlib.ExitStack() as stack:
+                self._patch(stack, brom)
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "LIDAR_PRELOADER_SHA256", hashlib.sha256(b"2019").hexdigest()))
+                with mock.patch.object(INSTALLER, "require_backup_outside_checkout",
+                                       side_effect=lambda path: Path(path)), \
+                     mock.patch("builtins.input", return_value=""):
+                    with self.assertRaisesRegex(INSTALLER.InstallerError,
+                                                "preloader generation is unsupported"):
+                        INSTALLER.lidar_backup_and_drill(root / "chain", backup)
+            self.assertEqual(brom.writes, [])
+            self.assertFalse((backup / INSTALLER.LIDAR_DRILL_REPORT).exists())
+
+    def test_a_reused_backup_with_a_foreign_preloader_is_refused_before_the_drill(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup = root / "backup"
+            brom = self._Brom()
+            with contextlib.ExitStack() as stack:
+                self._patch(stack, brom)
+                manifest = INSTALLER.lidar_backup(root / "chain", backup)
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "LIDAR_PRELOADER_SHA256", hashlib.sha256(b"2019").hexdigest()))
+                with mock.patch.object(INSTALLER, "require_backup_outside_checkout",
+                                       side_effect=lambda path: Path(path)), \
+                     mock.patch("builtins.input", return_value=""):
+                    with self.assertRaisesRegex(INSTALLER.InstallerError,
+                                                "preloader generation is unsupported"):
+                        INSTALLER.lidar_backup_and_drill(root / "chain", backup)
+            self.assertEqual(brom.writes, [])
+            self.assertFalse((backup / INSTALLER.LIDAR_DRILL_REPORT).exists())
+
+
 
 
 class RadarKaeruMigrationKitTests(unittest.TestCase):

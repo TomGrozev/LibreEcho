@@ -255,6 +255,24 @@ GPT_FIX_NEXT_STEPS = (
     "running old LibreEcho to bootloader or fastboot, and do not boot it again after the kit: "
     "the old OS overwrites the Kaeru chain in expdb (issue #325)."
 )
+# The Lidar chain is built and assembled on the owner's machine; the installer
+# never downloads it. It builds the images into the host chain directory and
+# runs the writer from there. The preloader is the 2019 build from boot area 1.
+LIDAR_PRELOADER_SHA256 = "fb987ad9cd2af5e4d86e6476f1f154e555795d915d247a23110b80ed0363de45"
+# Reviewed stock lk_a and tee1 digests that Kaeru and Koboreru may be built
+# from, identical to release/lidar-donors.json (a test asserts they match). The
+# value names the firmware the donor came from. A digest that is absent is
+# refused before any chain write, so an unreviewed LK or TEE build cannot slip
+# through. The marketing Fire OS version was not recorded for this build, so the
+# LK build descriptor identifies it (lab-notes/phase-01 and phase-04).
+LIDAR_DONORS = {
+    "lk_a": {"e1f541d1a793ca98d2d995f875d227998bd5ac6368e44d814f63a6515fff9d5c":
+             "LK build 6f7225e-20230407_030004"},
+    "tee1": {"aa2b92914cf3dc8dcfebc958b99d752cb98bb20a79bf48570639587c838ad75e":
+             "LK build 6f7225e-20230407_030004"},
+}
+LIDAR_DONOR_AREAS = ("lk_a", "tee1")
+LIDAR_DONOR_REPORT = RELEASE_REPOSITORY + "/issues/394"
 # A stock bootloader refuses `oem kaeru-version`; anything else is indeterminate.
 FASTBOOT_COMMAND_REFUSED = re.compile(
     r"FAIL(?:ED)?[^\n]*?(?:unknown command|not allowed|not supported|unsupported|invalid command|unrecognized|restricted on locked)",
@@ -1002,6 +1020,395 @@ def _expdb_kaeru_chain_ok(read: Any) -> bool:
     kaeru = _parse_lk_header(read(offset, LK_HEADER_MIN))
     return kaeru is not None and kaeru["name"] == b"kaeru" and kaeru["ext"] == LK_EXT_MAGIC
 
+
+# --- Lidar boot-chain backup and restore drill -------------------------------
+# The gate order is identify, back up, prove a restore, confirm the stock boot,
+# then write. The backup's file names and manifest schema keep the stock lk_a
+# and tee1 usable as the donors the chain build patches.
+LIDAR_FLASH_BYTES = 0x1C8000000
+LIDAR_BOOT_AREA_BYTES = 0x200000
+LIDAR_SECTOR_BYTES = 512
+LIDAR_BACKUP_SET = (
+    ("boot0", LIDAR_BOOT_AREA_BYTES),
+    ("boot1", LIDAR_BOOT_AREA_BYTES),
+    ("gpt", 0x16000),
+    ("gpt_backup", 0x4200),
+    ("lk_a", 0x100000),
+    ("tee1", 0x500000),
+    ("expdb", 0xA00000),
+)
+# boot0's sector 0 is rewritten last; boot1 is verified and never written.
+LIDAR_DRILL_ORDER = ("gpt", "gpt_backup", "expdb", "tee1", "boot0")
+LIDAR_NEVER_WRITE = frozenset({"boot1"})
+LIDAR_BACKUP_MANIFEST = "backup-manifest.json"
+LIDAR_DRILL_REPORT = "drill-report.json"
+LIDAR_STOCK_BOOT_REPORT = "stock-boot-report.json"
+LIDAR_BACKUP_SCHEMA = "libreecho-lidar-lab-backup-v1"
+LIDAR_DRILL_SCHEMA = "libreecho-lidar-drill-v1"
+LIDAR_STOCK_BOOT_SCHEMA = "libreecho-lidar-stock-boot-v1"
+LIDAR_STOCK_BOOT_TOKEN = "stock-boot-ok"
+# A unit that already runs Kaeru carries this expdb header; the backup and the
+# drill both refuse to touch expdb then.
+LIDAR_KAERU_EXPDB_MAGIC = b"\x88\x16\x88\x58"
+
+
+def lidar_require_reviewed_donors(records: dict[str, dict[str, Any]]) -> None:
+    """Refuse a stock lk_a or tee1 that is not a reviewed donor build.
+
+    Kaeru and Koboreru are patched from these two areas, so a different LK or
+    TEE revision changes the bytes the chain depends on. The digests come from
+    the unit's own backup; the allowlist is the reviewed stock set.
+    """
+    unknown = [f"{area} {records[area]['sha256']}"
+               for area in LIDAR_DONOR_AREAS
+               if area in records
+               and records[area]["sha256"] not in LIDAR_DONORS[area]]
+    if unknown:
+        raise InstallerError(
+            "stock boot-chain donor is not a reviewed build: " + ", ".join(unknown)
+            + ". Refusing to build or write a chain from unknown firmware. "
+            "To have a new firmware version reviewed, open an issue at "
+            f"{LIDAR_DONOR_REPORT} with the firmware version and these sha256 "
+            "digests; never attach the dump, a path or a serial number.")
+
+
+def _lidar_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_bytes(data)
+    os.replace(temporary, path)
+
+
+def _lidar_write_json(path: Path, value: Any) -> None:
+    _lidar_write_bytes(path, (json.dumps(value, indent=2, sort_keys=True) + "\n").encode())
+
+
+def default_lidar_backup_dir(state_root: Path | str, install_id: str) -> Path:
+    """Host-side backup directory for this install ID; never inside the checkout."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", install_id):
+        raise InstallerError("unsafe install id")
+    return Path(state_root) / "lidar-backup" / install_id
+
+
+def require_backup_outside_checkout(path: Path | str) -> Path:
+    """Refuse a backup path a commit could pick up; the images embed Amazon bytes."""
+    resolved = Path(path).expanduser().resolve()
+    probe = resolved
+    while not probe.is_dir() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        proc = subprocess.run(["git", "-C", str(probe), "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True)
+    except OSError:
+        return resolved
+    if proc.returncode != 0:
+        return resolved
+    root = Path(proc.stdout.strip()).resolve()
+    if resolved == root or root in resolved.parents:
+        raise InstallerError(
+            f"{resolved} is inside the git checkout {root}; the Lidar backup holds "
+            "Amazon boot-chain bytes, so pass a directory outside it"
+        )
+    return resolved
+
+
+def _lidar_brom_argv(chain_dir: Path | str, *arguments: str) -> list[str]:
+    return ["python3", str(Path(chain_dir) / "modules" / "lidar_brom.py"), *arguments]
+
+
+def lidar_brom_identity(chain_dir: Path | str, *, timeout: float = 120) -> dict[str, Any]:
+    """The BROM identity, refused unless it is the reviewed Lidar geometry."""
+    require_host_commands("python3")
+    result = _run_command(_lidar_brom_argv(chain_dir, "identity"), timeout)
+    try:
+        value = json.loads(result.stdout)
+        hwcode = int(value["hwcode"], 0)
+        flash_bytes = int(value["user_bytes"])
+        boot_area_bytes = int(value["boot1_bytes"])
+        sector_bytes = int(value["sector_bytes"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        excerpt = " | ".join((result.stdout + result.stderr).strip().splitlines()[-3:])
+        raise InstallerError(
+            f"lidar_brom.py identity output is not the documented JSON ({error}): {excerpt}"
+        ) from error
+    if hwcode != 0x8167:
+        raise InstallerError(f"BROM reports hwcode 0x{hwcode:x}, expected 0x8167; not a Lidar")
+    if flash_bytes != LIDAR_FLASH_BYTES:
+        raise InstallerError(
+            f"eMMC user area is {flash_bytes} bytes, expected {LIDAR_FLASH_BYTES}")
+    if boot_area_bytes != LIDAR_BOOT_AREA_BYTES:
+        raise InstallerError(
+            f"eMMC boot area is {boot_area_bytes} bytes, expected {LIDAR_BOOT_AREA_BYTES}")
+    if sector_bytes != LIDAR_SECTOR_BYTES:
+        raise InstallerError("eMMC logical sector size is not 512")
+    return {"hwcode": hwcode, "flash_bytes": flash_bytes,
+            "boot_area_bytes": boot_area_bytes, "sector_bytes": sector_bytes}
+
+
+def lidar_brom_read(chain_dir: Path | str, name: str, size: int, *, timeout: float = 1200) -> bytes:
+    """Read one whole boot-chain area through the chain directory's BROM tool."""
+    with tempfile.TemporaryDirectory(prefix="libreecho-lidar-") as temporary:
+        target = Path(temporary) / "read.bin"
+        _run_command(_lidar_brom_argv(chain_dir, "read", "--area", name, "--output", str(target)),
+                     timeout)
+        try:
+            data = target.read_bytes()
+        except OSError as error:
+            raise InstallerError(f"lidar_brom.py produced no read for {name}: {error}") from error
+    if len(data) != size:
+        raise InstallerError(f"read from {name!r}: wanted exactly {size} bytes, got {len(data)}")
+    return data
+
+
+def lidar_brom_write(chain_dir: Path | str, name: str, offset: int, data: bytes,
+                     *, timeout: float = 1200) -> None:
+    """Write one aligned slice back through the BROM tool, which readback-verifies."""
+    if name in LIDAR_NEVER_WRITE:
+        raise InstallerError(f"{name} (eMMC boot area 2) is never written")
+    if not data or len(data) % LIDAR_SECTOR_BYTES or offset % LIDAR_SECTOR_BYTES:
+        raise InstallerError(f"{name}: the write is not 512-byte aligned")
+    with tempfile.TemporaryDirectory(prefix="libreecho-lidar-") as temporary:
+        source = Path(temporary) / "write.bin"
+        source.write_bytes(data)
+        _run_command(_lidar_brom_argv(
+            chain_dir, "write", "--area", name, "--offset", hex(offset),
+            "--input", str(source), "--approve-write"), timeout)
+
+
+def _lidar_refuse_kaeru_expdb(name: str, data: bytes | None) -> None:
+    if name == "expdb" and data is not None and data.startswith(LIDAR_KAERU_EXPDB_MAGIC):
+        raise InstallerError(
+            "expdb starts with the Kaeru magic; this unit already runs Kaeru, "
+            "so neither backup nor drill may touch expdb")
+
+
+def _lidar_backup_record(value: Any, area: str, size: int) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != {"file", "size", "sha256"}:
+        raise InstallerError(f"manifest: {area} must name file, size and sha256")
+    if value["size"] != size:
+        raise InstallerError(
+            f"manifest: {area} size {value['size']} does not match the backup set size {size}")
+    name = value["file"]
+    if (not isinstance(name, str) or not name or len(name) > 200
+            or "/" in name or "\\" in name or name.startswith(".")):
+        raise InstallerError(f"manifest: refusing unsafe file name {name!r}")
+    if not isinstance(value["sha256"], str) or not SHA256.fullmatch(value["sha256"]):
+        raise InstallerError("manifest: expected a lowercase hex64 sha256")
+    return {"file": name, "size": size, "sha256": value["sha256"]}
+
+
+def lidar_verify_backup(backup_dir: Path | str, manifest_path: Path | str) -> dict[str, dict[str, Any]]:
+    """Check presence, exact size and sha256 of every file the manifest pins."""
+    manifest_path = Path(manifest_path)
+    try:
+        value = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise InstallerError(f"backup manifest is missing or unreadable: {manifest_path}") from error
+    except json.JSONDecodeError as error:
+        raise InstallerError(f"manifest {manifest_path} is not JSON: {error}") from error
+    if not isinstance(value, dict) or set(value) != {"schema", "device", "files"}:
+        raise InstallerError("manifest: expected exactly schema, device and files")
+    if value["schema"] != LIDAR_BACKUP_SCHEMA:
+        raise InstallerError(f"manifest: schema must be {LIDAR_BACKUP_SCHEMA!r}")
+    device = value["device"]
+    if not isinstance(device, dict) or set(device) != {
+            "hwcode", "flash_bytes", "boot_area_bytes"}:
+        raise InstallerError("manifest: device must name hwcode, flash_bytes and boot_area_bytes")
+    if (device["hwcode"] != "0x8167" or device["flash_bytes"] != LIDAR_FLASH_BYTES
+            or device["boot_area_bytes"] != LIDAR_BOOT_AREA_BYTES):
+        raise InstallerError("manifest: device geometry is not the Lidar geometry")
+    files = value["files"]
+    if not isinstance(files, dict):
+        raise InstallerError("manifest: files must be an object")
+    expected = {name for name, _size in LIDAR_BACKUP_SET}
+    if set(files) != expected:
+        raise InstallerError(
+            "manifest: backup entries differ from the Lidar set: "
+            + ", ".join(sorted(set(files) ^ expected)))
+    parsed = {name: _lidar_backup_record(files[name], name, size)
+              for name, size in LIDAR_BACKUP_SET}
+    findings: list[str] = []
+    for area, record in parsed.items():
+        path = Path(backup_dir) / record["file"]
+        try:
+            stat = path.stat()
+        except OSError:
+            findings.append(f"{area}: {record['file']} is not present")
+            continue
+        if not path.is_file() or path.is_symlink():
+            findings.append(f"{area}: {record['file']} is not a regular file")
+        elif stat.st_size != record["size"]:
+            findings.append(f"{area}: {record['file']} is {stat.st_size} bytes, "
+                            f"expected {record['size']}")
+        elif _sha256(path) != record["sha256"]:
+            findings.append(f"{area}: {record['file']} is {_sha256(path)}, "
+                            f"manifest pins {record['sha256']}")
+    if findings:
+        raise InstallerError("backup set is not usable: " + "; ".join(findings))
+    lidar_require_reviewed_donors(parsed)
+    return parsed
+
+
+def lidar_require_pinned_preloader(backup_dir: Path | str,
+                                   records: dict[str, dict[str, Any]]) -> None:
+    """Refuse a BOOT0 that is not the pinned 2019 preloader before any write.
+
+    The chain writes this unit's own preloader image back over boot area 1, so
+    any other generation is unsupported. The check runs right after the backup
+    and before the restore drill, which is the first write.
+    """
+    digest = _sha256(Path(backup_dir) / records["boot0"]["file"])
+    if digest != LIDAR_PRELOADER_SHA256:
+        raise InstallerError(
+            f"this unit's BOOT0 preloader is sha256:{digest}, not the pinned 2019 "
+            f"build {LIDAR_PRELOADER_SHA256}; this preloader generation is unsupported")
+
+
+def lidar_backup(chain_dir: Path | str, backup_dir: Path | str, *, timeout: float = 1200) -> Path:
+    """Read every boot-chain area twice, pin it in a manifest, and verify it.
+
+    A manifest already in the directory is never overwritten; the caller
+    verifies and reuses it instead. A second read of every area must hash to
+    the first, so a flaky BROM read refuses the run before anything is written.
+    """
+    backup_dir = Path(backup_dir)
+    manifest_path = backup_dir / LIDAR_BACKUP_MANIFEST
+    if manifest_path.exists():
+        raise InstallerError(f"{manifest_path} already exists; a backup is never overwritten")
+    if backup_dir.exists() and any(backup_dir.iterdir()):
+        raise InstallerError(f"{backup_dir} is not empty; use a new backup directory")
+    identity = lidar_brom_identity(chain_dir)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    records: dict[str, dict[str, Any]] = {}
+    for area, size in LIDAR_BACKUP_SET:
+        path = backup_dir / f"{area}.bin"
+        first = lidar_brom_read(chain_dir, area, size, timeout=timeout)
+        _lidar_refuse_kaeru_expdb(area, first)
+        _lidar_write_bytes(path, first)
+        second = lidar_brom_read(chain_dir, area, size, timeout=timeout)
+        if hashlib.sha256(first).digest() != hashlib.sha256(second).digest():
+            raise InstallerError(
+                f"{area}: a fresh second readback does not hash to the first read; "
+                "the backup is not trustworthy")
+        records[area] = {"file": path.name, "size": size,
+                         "sha256": hashlib.sha256(first).hexdigest()}
+        print(f"BACKUP STAGE: {area} {size} bytes sha256:"
+              f"{records[area]['sha256']}", flush=True)
+    lidar_require_reviewed_donors(records)
+    manifest = {
+        "schema": LIDAR_BACKUP_SCHEMA,
+        "device": {"hwcode": "0x8167", "flash_bytes": identity["flash_bytes"],
+                   "boot_area_bytes": identity["boot_area_bytes"]},
+        "files": records,
+    }
+    _lidar_write_json(manifest_path, manifest)
+    lidar_verify_backup(backup_dir, manifest_path)
+    print(f"BACKUP STAGE: manifest verified at {manifest_path}. Keep this directory safe: "
+          "it holds this unit's own stock boot chain.", flush=True)
+    return manifest_path
+
+
+def lidar_drill(chain_dir: Path | str, backup_dir: Path | str, manifest_path: Path | str,
+                report_path: Path | str, *, timeout: float = 1200) -> Path:
+    """Prove a restore: rewrite every backed-up area with its own bytes, then read back.
+
+    boot1 is read and compared but never written. Any mismatch refuses the run
+    before the chain write, so the backup is known to be restorable first.
+    """
+    backup_dir = Path(backup_dir)
+    manifest_path = Path(manifest_path)
+    report_path = Path(report_path)
+    files = lidar_verify_backup(backup_dir, manifest_path)
+    contents = {name: (backup_dir / record["file"]).read_bytes()
+                for name, record in files.items()}
+    _lidar_refuse_kaeru_expdb("expdb", contents["expdb"])
+    sizes = dict(LIDAR_BACKUP_SET)
+    boot1 = lidar_brom_read(chain_dir, "boot1", sizes["boot1"], timeout=timeout)
+    if boot1 != contents["boot1"]:
+        raise InstallerError("drill boot1 (never written): readback does not match the backup")
+    for name in LIDAR_DRILL_ORDER:
+        expected = contents[name]
+        size = sizes[name]
+        actual = lidar_brom_read(chain_dir, name, size, timeout=timeout)
+        if actual != expected:
+            raise InstallerError(f"drill pre-check {name}: readback does not match the backup")
+        if name == "boot0":
+            lidar_brom_write(chain_dir, "boot0", LIDAR_SECTOR_BYTES,
+                             expected[LIDAR_SECTOR_BYTES:], timeout=timeout)
+            actual = lidar_brom_read(chain_dir, "boot0", size, timeout=timeout)
+            if actual[LIDAR_SECTOR_BYTES:] != expected[LIDAR_SECTOR_BYTES:]:
+                raise InstallerError("drill boot0 body: readback does not match the backup")
+            lidar_brom_write(chain_dir, "boot0", 0, expected[:LIDAR_SECTOR_BYTES],
+                             timeout=timeout)
+            actual = lidar_brom_read(chain_dir, "boot0", size, timeout=timeout)
+        else:
+            lidar_brom_write(chain_dir, name, 0, expected, timeout=timeout)
+            actual = lidar_brom_read(chain_dir, name, size, timeout=timeout)
+        if actual != expected:
+            raise InstallerError(f"drill {name}: readback does not match the backup")
+        print(f"DRILL STAGE: {name} rewritten with its own bytes and read back.", flush=True)
+    boot1 = lidar_brom_read(chain_dir, "boot1", sizes["boot1"], timeout=timeout)
+    if boot1 != contents["boot1"]:
+        raise InstallerError("drill boot1 (never written): the drill changed it")
+    report = {
+        "schema": LIDAR_DRILL_SCHEMA,
+        "ok": True,
+        "manifest_sha256": _sha256(manifest_path),
+        "areas": list(LIDAR_DRILL_ORDER),
+        "boot1": "verified-unchanged",
+    }
+    _lidar_write_json(report_path, report)
+    print(f"DRILL STAGE: restore drill passed; report at {report_path}.", flush=True)
+    return report_path
+
+
+def lidar_stock_boot_gate(report_path: Path | str, *, prompt=input) -> None:
+    """Require the operator to confirm the unit still boots stock after the drill."""
+    print("STOCK-BOOT CHECK:", flush=True)
+    print("  1. Unplug USB and remove the unit's power.", flush=True)
+    print("  2. Apply power without USB and watch for a normal stock startup.", flush=True)
+    print("  3. Remove power, then hold the Action button and apply power "
+          "to re-enter BROM.", flush=True)
+    try:
+        answer = prompt(f"Type {LIDAR_STOCK_BOOT_TOKEN!r} after the stock unit started "
+                        "normally: ").strip()
+    except EOFError as error:
+        raise InstallerError(
+            "the stock-boot check needs an interactive terminal; no chain write is "
+            "authorized without it") from error
+    if answer != LIDAR_STOCK_BOOT_TOKEN:
+        raise InstallerError("stock boot was not confirmed; no chain write is authorized")
+    _lidar_write_json(Path(report_path), {
+        "schema": LIDAR_STOCK_BOOT_SCHEMA, "ok": True,
+        "confirmed_at": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+    })
+
+
+def lidar_backup_and_drill(chain_dir: Path | str, backup_dir: Path | str, *,
+                           prompt=input, timeout: float = 1200) -> Path:
+    """Identify, back up (or verify an existing backup), drill, then require a stock boot.
+
+    The installer runs the sequence itself so the one-step install cannot skip
+    the backup.
+    """
+    backup_dir = require_backup_outside_checkout(backup_dir)
+    print("BACKUP STAGE: put the unit into MT8167 BROM download mode "
+          "(hold the Action button and apply power), then keep it connected.", flush=True)
+    if sys.stdin.isatty():
+        input("Press Enter once the unit is in BROM... ")
+    manifest_path = backup_dir / LIDAR_BACKUP_MANIFEST
+    if manifest_path.exists():
+        print(f"BACKUP STAGE: reusing the backup at {backup_dir}.", flush=True)
+    else:
+        lidar_brom_identity(chain_dir)
+        manifest_path = lidar_backup(chain_dir, backup_dir, timeout=timeout)
+    records = lidar_verify_backup(backup_dir, manifest_path)
+    lidar_require_pinned_preloader(backup_dir, records)
+    print(f"BACKUP STAGE: backup verified at {backup_dir}.", flush=True)
+    lidar_drill(chain_dir, backup_dir, manifest_path, backup_dir / LIDAR_DRILL_REPORT,
+                timeout=timeout)
+    lidar_stock_boot_gate(backup_dir / LIDAR_STOCK_BOOT_REPORT, prompt=prompt)
+    return manifest_path
 
 def _adb_expdb_node(adb_bin: str, serial: str) -> str | None:
     """Resolve the expdb block node from sysfs PARTNAME; exactly one match or None."""
@@ -3701,6 +4108,10 @@ def main() -> None:
     parser.add_argument("--release-repository", default=RELEASE_REPOSITORY)
     parser.add_argument("--download-root", type=Path, default=Path.home() / ".cache/libreecho-installer/downloads")
     parser.add_argument("--amonet-zip", type=Path, help="pinned Amonet ZIP (required only for locked devices)")
+    parser.add_argument(
+        "--lidar-backup-dir", type=Path,
+        help=("host directory for the Lidar boot-chain backup and drill reports "
+              "(default: <state-root>/lidar-backup/<install-id>; must be outside the checkout)"))
     parser.add_argument("--fastboot-bin", default="fastboot")
     parser.add_argument("--adb-bin", default="adb")
     parser.add_argument("--fastboot-serial", default="auto")
@@ -3792,6 +4203,7 @@ def main() -> None:
                             raise InstallerError("one-shot requires --release-tag")
                         result = one_shot(
                             args.release_dir, args.amonet_zip,
+                            lidar_backup_dir=args.lidar_backup_dir,
                             release_repository=args.release_repository, download_root=args.download_root,
                             cache_root=args.cache_root,
                             state_root=args.state_root, install_id=args.install_id,
