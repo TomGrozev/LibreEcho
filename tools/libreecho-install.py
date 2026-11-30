@@ -679,6 +679,27 @@ TARGET_INDEX = {
               "soc": "mt8167", "arch": "arm64", "hw_profile": "lidar@1",
               "boot_slots": ["boot_a", "boot_b"]},
 }
+# Generated from release/targets/*.json; verified by Product target tests.
+# Mirrors Installer-Web's per-profile hardwareAccepted gate: a descriptor whose
+# hardware_accepted is false is refused unless the operator opts in.
+TARGET_HARDWARE_ACCEPTED = {"radar_puffin": True, "biscuit": True, "lidar": False}
+
+
+def target_hardware_accepted(target: str) -> bool:
+    """True only when the target's descriptor has passed hardware acceptance."""
+    return TARGET_HARDWARE_ACCEPTED.get(target) is True
+
+
+def require_target_hardware_acceptance(target: str, *, allow_unaccepted: bool = False) -> None:
+    """Refuse an unaccepted target unless the operator passed the explicit opt-in."""
+    if allow_unaccepted or target_hardware_accepted(target):
+        return
+    raise InstallerError(
+        f"{target} has not completed hardware acceptance, so this installer refuses it; "
+        "pass --accept-unaccepted-target to install the experimental target anyway"
+    )
+
+
 # How a target's boot chain gets to Kaeru fastboot. "amonet" pins a community
 # fastbrick payload; "already-converted" sends no fastbrick payload and only
 # accepts a unit that already answers as Kaeru fastboot at this gate. Lidar's
@@ -3330,6 +3351,7 @@ def one_shot(
     install_host_deps: bool = False,
     lidar_backup_dir: Path | str | None = None,
     build_lidar_chain: bool = False,
+    allow_unaccepted_target: bool = False,
     emulator_root: Path | str | None = None,
     emulator_kernel: Path | str | None = None,
     emulator_initramfs: Path | str | None = None,
@@ -3387,6 +3409,7 @@ def one_shot(
             target = verify_fastboot_product(fastboot_bin, select_fastboot_serial(fastboot_bin, fastboot_serial))
         if target not in TARGET_INDEX:
             raise InstallerError("unknown target")
+        require_target_hardware_acceptance(target, allow_unaccepted=allow_unaccepted_target)
         _require_lidar_pyusb(target)
         if release_dir is None:
             release_dir = download_release(release_tag, release_repository, download_root, target)
@@ -4662,6 +4685,11 @@ def main() -> None:
         help=("build the Lidar chain on this machine from the unit's own lk_a and "
               "tee1 after the backup"))
     parser.add_argument(
+        "--accept-unaccepted-target", action="store_true",
+        help=("install a target whose release/targets/<target>.json keeps "
+              "hardware_accepted=false (experimental; for owner acceptance runs)"),
+    )
+    parser.add_argument(
         "--lidar-backup-dir", type=Path,
         help=("host directory for the Lidar boot-chain backup and drill reports "
               "(default: <state-root>/lidar-backup/<install-id>; must be outside the checkout)"))
@@ -4758,6 +4786,7 @@ def main() -> None:
                             args.release_dir, args.amonet_zip,
                             lidar_backup_dir=args.lidar_backup_dir,
                             build_lidar_chain=args.build_lidar_chain,
+                            allow_unaccepted_target=args.accept_unaccepted_target,
                             release_repository=args.release_repository, download_root=args.download_root,
                             cache_root=args.cache_root,
                             state_root=args.state_root, install_id=args.install_id,

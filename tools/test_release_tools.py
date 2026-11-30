@@ -1310,6 +1310,202 @@ class LidarBackupDrillTests(unittest.TestCase):
             self.assertFalse((backup / INSTALLER.LIDAR_DRILL_REPORT).exists())
 
 
+class LidarHardwareAcceptanceTests(unittest.TestCase):
+    """The CLI installer refuses an unaccepted descriptor unless told explicitly."""
+
+    def test_acceptance_table_matches_the_target_descriptors(self):
+        descriptors = {}
+        for path in (ROOT / "release/targets").glob("*.json"):
+            value = json.loads(path.read_text(encoding="utf-8"))
+            descriptors[value["target_id"]] = value["hardware_accepted"]
+        self.assertEqual(INSTALLER.TARGET_HARDWARE_ACCEPTED, descriptors)
+        self.assertEqual(set(descriptors), set(INSTALLER.TARGET_INDEX))
+
+    def test_unaccepted_target_is_refused_without_the_opt_in(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(INSTALLER.InstallerError, "hardware acceptance"):
+                INSTALLER.one_shot(
+                    None, None, cache_root=root / "cache", state_root=root / "state",
+                    release_tag="lidar-v0.1.0", execute_hardware=True, target="lidar")
+        INSTALLER.require_target_hardware_acceptance("lidar", allow_unaccepted=True)
+        INSTALLER.require_target_hardware_acceptance("radar_puffin")
+
+    def test_stock_lidar_backs_up_before_the_chain_write(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "bundle.tar").write_bytes(b"bundle")
+            order: list[str] = []
+            manifest = {"boot": {"name": "boot.img", "sha256": "a" * 64}}
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER, "adb_forward_command"))
+                stack.enter_context(mock.patch.object(INSTALLER, "require_host_commands"))
+                stack.enter_context(mock.patch.object(INSTALLER, "prepare_fastboot_tools",
+                                                      return_value="fastboot"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_require_lidar_pyusb"))
+                stack.enter_context(mock.patch.object(INSTALLER, "lidar_bootchain_required",
+                                                      return_value=True))
+                stack.enter_context(mock.patch.object(INSTALLER, "validate_lidar_chain"))
+                stack.enter_context(mock.patch.object(INSTALLER, "default_lidar_chain_dir",
+                                                      return_value=root / "chain"))
+                stack.enter_context(mock.patch.object(INSTALLER, "lidar_prepare_chain_tools"))
+                stack.enter_context(mock.patch.object(INSTALLER, "validate_lidar_chain_tools"))
+                stack.enter_context(mock.patch.object(INSTALLER, "lidar_build_chain_images"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "lidar_backup_and_drill",
+                    side_effect=lambda *a, **k: order.append("backup")))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "install_lidar_chain",
+                    side_effect=INSTALLER.InstallerError("stop after the chain write")))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_prepare", return_value=(manifest, root / "bundle.tar")))
+                stack.enter_context(mock.patch.object(INSTALLER, "validate_public_boot_image"))
+                with self.assertRaisesRegex(INSTALLER.InstallerError,
+                                            "stop after the chain write"):
+                    INSTALLER.one_shot(
+                        root / "release", None, cache_root=root / "cache",
+                        state_root=root / "state", release_tag="lidar-v0.1.0",
+                        fastboot_bin="fastboot", adb_bin="adb", fastboot_serial="auto",
+                        execute_hardware=True, open_browser=False, target="lidar",
+                        build_lidar_chain=True, allow_unaccepted_target=True)
+        self.assertEqual(order, ["backup"])
+
+
+class LidarBackupBehaviourTests(unittest.TestCase):
+    """The Lidar install writes userdata and the two boot slots after the chain.
+
+    The stock-unit path first backs up the boot chain and proves a restore
+    (``lidar_backup_and_drill``); this class drives a unit already on Kaeru, so
+    its write shape stays userdata plus the boot slots, like Radar and Biscuit.
+    """
+
+    tag = "radar-puffin-v0.14.6"
+    prefix = "libreecho-lidar-v0.14.6"
+
+    def _release(self, root: Path) -> Path:
+        release = root / "release"
+        release.mkdir()
+        boot = bytearray(INSTALLER.BOOT_BYTES)
+        boot[:8] = b"ANDROID!"
+        struct.pack_into("<I", boot, 8, 1)
+        boot[64:64 + len(INSTALLER.BOOTOPT)] = INSTALLER.BOOTOPT
+        files = {
+            f"{self.prefix}-boot.img": bytes(boot),
+            f"{self.prefix}-ota-public-key.hex": b"a" * 64 + b"\n",
+            f"{self.prefix}-installer.py": b"# verified fixture installer\n",
+            f"{self.prefix}-release-notes.md": b"# fixture\n",
+        }
+        for name, data in files.items():
+            (release / name).write_bytes(data)
+        records = {name: {"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                   for name, data in files.items()}
+        manifest = {
+            "schema": INSTALLER.SCHEMA, "release": self.tag, "board": "lidar",
+            "soc": "mt8167", "image_profile": "ota", "service_profile": "production",
+            "boot": records[f"{self.prefix}-boot.img"],
+            "ota_public_key": records[f"{self.prefix}-ota-public-key.hex"],
+            "features": [],
+            # Lidar has no Amonet payload: the manifest keeps the key and leaves
+            # the record empty.
+            "amonet": {},
+        }
+        bundle = release / f"{self.prefix}-initial-install.tar"
+        with tarfile.open(bundle, "w") as archive:
+            data = json.dumps(manifest).encode()
+            item = tarfile.TarInfo("manifest.json"); item.size = len(data)
+            archive.addfile(item, io.BytesIO(data))
+            for name in files:
+                if not name.endswith(("-installer.py", "-release-notes.md")):
+                    archive.add(release / name, arcname=name)
+        (release / f"{self.prefix}-SHA256SUMS").write_text(
+            "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                    for path in sorted(release.iterdir()) if path.is_file()))
+        return release
+
+    def _command(self, calls):
+        def run(argv, timeout, *, check=True):
+            calls.append(list(argv))
+            if argv[-2:] == ["oem", "kaeru-version"]:
+                return subprocess.CompletedProcess(argv, 0, "", "(bootloader) kaeru-v2\nOKAY\n")
+            if "partition-size:" in argv[-1]:
+                name = argv[-1].split(":", 1)[1]
+                value = "0x1000000" if name in ("boot_a", "boot_b") else ""
+                return subprocess.CompletedProcess(argv, 0, "", f"partition-size:{name}: {value}\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return run
+
+    def test_lidar_writes_only_userdata_and_boot_slots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            release = self._release(root)
+            calls: list = []
+            formatted: list = []
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER, "require_host_commands"))
+                stack.enter_context(mock.patch.object(INSTALLER, "prepare_fastboot_tools", return_value="fake-fastboot"))
+                stack.enter_context(mock.patch.object(INSTALLER, "fastboot_devices", return_value=["SERIAL"]))
+                stack.enter_context(mock.patch.object(INSTALLER, "select_fastboot_serial", return_value="SERIAL"))
+                stack.enter_context(mock.patch.object(INSTALLER, "wait_for_fastboot_serial", return_value="SERIAL"))
+                stack.enter_context(mock.patch.object(INSTALLER, "verify_fastboot_product", return_value="lidar"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "format_userdata_in_fastboot", side_effect=lambda *a, **k: formatted.append("userdata")))
+                stack.enter_context(mock.patch.object(INSTALLER, "reboot_to_installed_system"))
+                stack.enter_context(mock.patch.object(INSTALLER, "wait_for_first_boot_adb"))
+                stack.enter_context(mock.patch.object(INSTALLER, "collect_adb_diagnostics"))
+                stack.enter_context(mock.patch.object(INSTALLER, "verify_adb_payload_readback"))
+                stack.enter_context(mock.patch.object(INSTALLER, "stage_device_features"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_complete_install", return_value={"phase": "WEBUI_FORWARDED"}))
+                expdb_gate = stack.enter_context(mock.patch.object(
+                    INSTALLER, "require_lidar_expdb_generation", return_value="kaeru-v2"))
+                # Host dependencies belong to the preflight; this test drives the
+                # write shape with a stubbed transport.
+                stack.enter_context(mock.patch.object(INSTALLER, "_require_lidar_pyusb"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_run_command", side_effect=self._command(calls)))
+                result = INSTALLER.one_shot(
+                    release, None, cache_root=root / "cache", state_root=root / "state",
+                    install_id="test", release_tag=self.tag, fastboot_bin="fake-fastboot",
+                    adb_bin="fake-adb", fastboot_serial="auto", execute_hardware=True,
+                    open_browser=False, target="lidar", allow_unaccepted_target=True)
+
+        self.assertEqual(result["phase"], "WEBUI_FORWARDED")
+        self.assertEqual(formatted, ["userdata"])
+        expdb_gate.assert_called()
+        flashed = [call[call.index("flash") + 1] for call in calls if "flash" in call]
+        self.assertEqual(flashed, ["boot_a", "boot_b"])
+        self.assertEqual(set(flashed) | set(formatted), {"userdata", "boot_a", "boot_b"})
+        self.assertEqual(flashed, INSTALLER.TARGET_INDEX["lidar"]["boot_slots"])
+        lowered = " ".join(" ".join(call) for call in calls).lower()
+        for forbidden in ("erase", "pull", "dump"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, lowered)
+        # Radar and Biscuit keep the same userdata-only shape.
+        for target in ("radar_puffin", "biscuit"):
+            self.assertEqual(set(INSTALLER.TARGET_INDEX[target]["boot_slots"]) | {"userdata"},
+                             {"userdata", "boot_a", "boot_b"})
+
+    def test_formatting_lidar_userdata_flashes_only_userdata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake_executable(root, "mke2fs")
+            fake_executable(root, "dumpe2fs")
+            flashes: list = []
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(INSTALLER, "verify_fastboot_product", return_value="lidar"))
+                stack.enter_context(mock.patch.object(
+                    INSTALLER, "_fastboot_partition_size", return_value=INSTALLER.USERDATA_LIDAR_STOCK_BYTES))
+                stack.enter_context(mock.patch.object(INSTALLER, "_userdata_ext4_features", return_value="extents"))
+                stack.enter_context(mock.patch.object(INSTALLER, "_run_command",
+                                                      return_value=subprocess.CompletedProcess([], 0, "", "")))
+                def write_sparse(_raw, sparse, *_):
+                    Path(sparse).write_bytes(b"sparse")
+                    return 1234
+                stack.enter_context(mock.patch.object(INSTALLER, "_write_userdata_sparse", side_effect=write_sparse))
+                stack.enter_context(mock.patch.object(INSTALLER, "_validate_android_sparse_image", return_value=1234))
+                stack.enter_context(mock.patch.object(INSTALLER, "_run_command_with_heartbeat",
+                                                      side_effect=lambda argv, *a, **k: flashes.append(list(argv))))
+                INSTALLER.format_userdata_in_fastboot(str(root / "fastboot"), "SERIAL", 30)
+        self.assertEqual(len(flashes), 1)
+        self.assertEqual(flashes[0][flashes[0].index("flash") + 1], "userdata")
 
 
 class RadarKaeruMigrationKitTests(unittest.TestCase):
