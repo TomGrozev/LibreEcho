@@ -226,11 +226,19 @@ so the feature inputs must all be present.
 
 ### Command
 
+`LIBREECHO_BUILD_ROOT` and `LIBREECHO_PRIVATE_ROOT` must stay outside every
+source tree. Keep a parent workspace directory that holds the LibreEcho
+checkout as a sibling, and point both variables at paths under that parent:
+
 ```sh
-export LIBREECHO_BUILD_ROOT=$PWD/work/product-build
+# Parent workspace, for example /srv/libreecho-work. It contains the
+# LibreEcho checkout; the build and private roots sit beside it, not inside it.
+export LIBREECHO_WORKSPACE=/srv/libreecho-work
+
+export LIBREECHO_BUILD_ROOT=$LIBREECHO_WORKSPACE/product-build
 export LIBREECHO_KERNEL_OUT=$LIBREECHO_BUILD_ROOT/kernel
-export LIBREECHO_PRIVATE_ROOT=$PWD/private
-export LIBREECHO_INPUTS_ROOT=$PWD/work/inputs/public-deps
+export LIBREECHO_PRIVATE_ROOT=$LIBREECHO_WORKSPACE/private
+export LIBREECHO_INPUTS_ROOT=$LIBREECHO_WORKSPACE/inputs/public-deps
 export LIBREECHO_OTA_SIGNING_KEY=$LIBREECHO_PRIVATE_ROOT/ota-signing-key.hex
 export LIBREECHO_OTA_PUBLIC_KEY=$LIBREECHO_PRIVATE_ROOT/keys/ed25519-public.hex
 export LIBREECHO_OTA_RELEASE=<x.y.z>
@@ -238,7 +246,7 @@ export LIBREECHO_TARGET_RELEASE_TAG=radar-puffin-build-<sha7>-<id16>-<build16>
 export LIBREECHO_OTA_EXPECTED_PUBLIC_KEY_SHA256=<sha256 of the public key file>
 # ...plus the toolchain, source-archive, and feature inputs listed above.
 
-build/build.sh --target lidar --profile ota --no-publish
+"$LIBREECHO_WORKSPACE"/LibreEcho/build/build.sh --target lidar --profile ota --no-publish
 ```
 
 ### Outputs
