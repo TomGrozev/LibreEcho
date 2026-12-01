@@ -160,6 +160,14 @@ USERDATA_TARGET_BYTES = {
 # foreign layout, not a different eMMC generation.
 USERDATA_MIN_BYTES = USERDATA_BYTES
 USERDATA_MAX_BYTES = 16 * 1024 * 1024 * 1024
+# Sparse userdata expands to every allocated ext4 block: inode tables, journal,
+# bitmaps and directory padding, not only live data. Radar and Biscuit stay at
+# the reviewed 64 MiB. A Lidar userdata is ~5 GiB and mkfs alone allocates about
+# 80 MB of inode tables plus a 64 MiB journal (157 MB on the unit in #16). Kaeru
+# advertises max-download-size 0x8000000 and receives no chunk that large
+# because sparse chunks are split, so 256 MiB is the Lidar programmed budget.
+USERDATA_WRITE_BUDGET_BYTES = 64 * 1024 * 1024
+USERDATA_WRITE_BUDGETS = {"lidar": 256 * 1024 * 1024}
 # Sparse userdata expands to roughly 1.09 GiB in LK. Do not apply the short
 # control-command timeout to this bounded eMMC operation.
 USERDATA_FLASH_TIMEOUT = 900
@@ -2114,7 +2122,13 @@ def verify_fastboot_product(fastboot_bin: str, serial: str, target=None, overrid
     return detected
 
 
-def _validate_android_sparse_image(path: Path, expected_bytes: int) -> int:
+def _userdata_write_budget(target: str | None) -> int:
+    """Programmed-data limit for a target's sparse userdata image."""
+    return USERDATA_WRITE_BUDGETS.get(target or "", USERDATA_WRITE_BUDGET_BYTES)
+
+
+def _validate_android_sparse_image(path: Path, expected_bytes: int,
+                                   budget: int = USERDATA_WRITE_BUDGET_BYTES) -> int:
     """Validate sparse geometry and bound the bytes LK must physically program."""
     data = path.read_bytes()
     if len(data) < 28:
@@ -2169,9 +2183,10 @@ def _validate_android_sparse_image(path: Path, expected_bytes: int) -> int:
         offset += total_size
     if offset != len(data) or expanded_blocks != total_blocks:
         raise InstallerError("generated userdata image has inconsistent sparse geometry")
-    if not has_dont_care or programmed_bytes > 64 * 1024 * 1024:
+    if not has_dont_care or programmed_bytes > budget:
         raise InstallerError(
-            "generated userdata image would make LK program too much data; sparse skip mode failed"
+            f"generated userdata image would make LK program too much data (limit={budget} bytes); "
+            "sparse skip mode failed"
         )
     return programmed_bytes
 
@@ -2271,7 +2286,8 @@ def _userdata_free_block_map(metadata: str, expected_bytes: int) -> bytearray:
         raise InstallerError("dumpe2fs free-block map is incomplete or inconsistent")
     return free
 
-def _write_userdata_sparse(raw: Path, sparse: Path, expected_bytes: int, metadata: str) -> int:
+def _write_userdata_sparse(raw: Path, sparse: Path, expected_bytes: int, metadata: str,
+                           budget: int = USERDATA_WRITE_BUDGET_BYTES) -> int:
     """Write Android RAW/DONT_CARE chunks from ext4 allocation, not host holes.
 
     Every allocated block is copied byte-for-byte, INCLUDING zeroed inode
@@ -2282,10 +2298,10 @@ def _write_userdata_sparse(raw: Path, sparse: Path, expected_bytes: int, metadat
         raise InstallerError("generated userdata filesystem has the wrong raw size")
     free = _userdata_free_block_map(metadata, expected_bytes)
     programmed_bytes = (len(free) - sum(free)) * 4096
-    if programmed_bytes > 64 * 1024 * 1024:
+    if programmed_bytes > budget:
         raise InstallerError(
             f"userdata allocated blocks exceed LK write budget: {programmed_bytes} bytes; "
-            "limit=67108864; refusing to flash"
+            f"limit={budget}; refusing to flash"
         )
     runs = []
     start = 0
@@ -2389,8 +2405,9 @@ def format_userdata_in_fastboot(fastboot_bin: str, serial: str, timeout: float,
         metadata = _run_command(
             ["env", "LC_ALL=C", str(dumpe2fs), str(raw)], max(timeout, 300)
         ).stdout
-        expected_programmed = _write_userdata_sparse(raw, sparse, size, metadata)
-        programmed_bytes = _validate_android_sparse_image(sparse, size)
+        budget = _userdata_write_budget(detected)
+        expected_programmed = _write_userdata_sparse(raw, sparse, size, metadata, budget)
+        programmed_bytes = _validate_android_sparse_image(sparse, size, budget)
         if programmed_bytes != expected_programmed:
             raise InstallerError("userdata sparse write accounting mismatch")
         print(

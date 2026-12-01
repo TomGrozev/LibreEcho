@@ -632,6 +632,33 @@ class LidarInstallerGateTests(unittest.TestCase):
         for legacy in INSTALLER.USERDATA_SUPPORTED_BYTES:
             self.assertEqual(INSTALLER._validate_userdata_partition_size(legacy, "biscuit"), legacy)
 
+    def test_boot_contract_is_selected_per_target(self):
+        def image(bootopt):
+            data = bytearray(INSTALLER.BOOT_BYTES)
+            data[:8] = b"ANDROID!"
+            struct.pack_into("<I", data, 8, 1)
+            data[64:64 + len(bootopt)] = bootopt
+            return bytes(data)
+
+        cases = (
+            ("lidar-arm64", INSTALLER.BOOTOPT_LIDAR, "lidar", True),
+            ("lidar-armv7", INSTALLER.BOOTOPT, "lidar", False),
+            ("radar-armv7", INSTALLER.BOOTOPT, "radar_puffin", True),
+            ("biscuit-arm64", INSTALLER.BOOTOPT_LIDAR, "biscuit", False),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "boot.img"
+            for name, bootopt, target, accepted in cases:
+                with self.subTest(name=name):
+                    data = image(bootopt)
+                    path.write_bytes(data)
+                    digest = hashlib.sha256(data).hexdigest()
+                    if accepted:
+                        INSTALLER.validate_public_boot_image(path, digest, target)
+                    else:
+                        with self.assertRaisesRegex(INSTALLER.InstallerError, "boot contract"):
+                            INSTALLER.validate_public_boot_image(path, digest, target)
+
     def test_lidar_payload_geometry_is_the_pinned_slot_layout(self):
         pinned = {"boot_a": "1000000", "boot_b": "1000000"}
         with mock.patch.object(INSTALLER, "_run_command", side_effect=self._fastboot(sizes=pinned)):
@@ -1402,7 +1429,7 @@ class LidarBackupBehaviourTests(unittest.TestCase):
         boot = bytearray(INSTALLER.BOOT_BYTES)
         boot[:8] = b"ANDROID!"
         struct.pack_into("<I", boot, 8, 1)
-        boot[64:64 + len(INSTALLER.BOOTOPT)] = INSTALLER.BOOTOPT
+        boot[64:64 + len(INSTALLER.BOOTOPT_LIDAR)] = INSTALLER.BOOTOPT_LIDAR
         files = {
             f"{self.prefix}-boot.img": bytes(boot),
             f"{self.prefix}-ota-public-key.hex": b"a" * 64 + b"\n",
