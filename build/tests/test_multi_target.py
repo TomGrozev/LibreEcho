@@ -532,6 +532,36 @@ class ReleaseTests(unittest.TestCase):
                     continue
                 self.assertEqual(path.read_bytes(), (root / 'after' / path.name).read_bytes(), path.name)
 
+    def test_twrp_skips_lidar_which_has_no_arm32_builder_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact, out = self.stable_combined(root)
+            builder = artifact / 'twrp-builder/build_install_bundle.py'; builder.parent.mkdir()
+            builder.write_text('')
+            (out / 'libreecho-lidar-v0.14.0-build.json').write_text(
+                json.dumps({'board': 'lidar', 'release': 'radar-puffin-v0.14.0'}))
+            calls = []
+            def run(command, **kwargs):
+                target = command[command.index('--target') + 1]
+                calls.append(target)
+                dest = Path(command[command.index('--out') + 1]); dest.mkdir()
+                slug = load_target(target)['release_slug']
+                (dest / ('libreecho-' + slug + '-install.zip')).write_bytes(('test-zip-' + target).encode())
+                (dest / ('libreecho-' + slug + '-bundle.manifest')).write_text(
+                    'target=' + target + '\ndevice=' + target + '\nfastboot_products=' +
+                    ','.join(load_target(target)['fastboot_products']) + '\n')
+            gate = mock.MagicMock()
+            gate.TARGETS = {target: load_target(target)['release_slug'] for target in PARITY_TARGETS}
+            with mock.patch.object(TWRP, 'platform_target_args', side_effect=lambda tool, target: ['--target', target]), \
+                 mock.patch.object(TWRP.subprocess, 'run', side_effect=run), \
+                 mock.patch.object(TWRP.importlib.util, 'find_spec', return_value=object()), \
+                 mock.patch.dict(sys.modules, {'release_completeness': gate}):
+                TWRP.build_installs(out, artifact)
+            self.assertEqual(set(calls), set(PARITY_TARGETS))
+            self.assertNotIn('lidar', calls)
+            self.assertFalse(any('lidar' in path.name.lower() and 'install' in path.name
+                                 for path in out.iterdir()))
+
     def test_twrp_calls_both_targets_and_keeps_radar_byte_copy_aliases(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

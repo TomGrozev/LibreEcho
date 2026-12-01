@@ -360,6 +360,7 @@ Then add the target to:
 | `release/target.schema.json` | the new `target_id`, `release_slug`, fastboot product and `hw_profile` enums, plus an `allOf` identity block like the `biscuit` one |
 | `build/ci/target_registry.py` | `KNOWN_TARGETS` and the expected `(slug, products, hw_profile)` identity |
 | `build/ci/validate-targets.py`, `build/build.sh` | the default and usage target lists |
+| `build/ci/prepare-twrp-installs.py` | `TWRP_TARGETS`, only if the shared ARM32 recovery builder has the target |
 | `tools/lidar_release_rules.py` | the target's release rules module: donor manifest schema and boot-chain signatures, passed with `--target-rules` |
 | `.github/workflows/build-release.yml`, `.github/workflows/publish-release.yml` | the `targets` input description and the target choice list |
 | `.github/workflows/release-gate.yml` | the target list in the `target-contracts` job's descriptor loop |
