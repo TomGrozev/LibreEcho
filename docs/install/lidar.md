@@ -22,7 +22,7 @@
 | Entry mode | USB fastboot on the stock device | MT8167 BROM on a stock unit (see below); fastboot only after the chain install |
 | Fastboot product | `RADAR` / `BISCUIT` | `LIDAR` |
 | Boot slots | `boot_a` / `boot_b`, readback accepts `*_x` names | `boot_a` / `boot_b` only; the Kaeru GPT has no `_x` stores |
-| userdata | target-specific accepted sizes | exactly 9647071 sectors (stock); formatted by the installer |
+| userdata | target-specific accepted sizes | the size the live GPT reports, inside the installer's safe bounds (9647071 sectors on the reviewed unit); formatted by the installer |
 | expdb | not read | read-only check: first 16 bytes must start with the MTK magic `88 16 88 58` before any flash write |
 | Kernel | `mt8163_arm32_defconfig`, Radar DTB | `mt8167_arm64_defconfig`, `libreecho-lidar.dtb`; OTA payloads stay ARM32 (armv7 userspace) |
 | Release | product-wide `radar-puffin-*` tags | same product-wide tag; Lidar assets are named `libreecho-lidar-*` |
@@ -164,9 +164,10 @@ ending means the chain is incomplete.
 ## After the chain
 
 When `fastboot getvar product` answers `LIDAR`, the installer formats
-`userdata` (exactly 9647071 sectors) and writes both boot slots with verified
-readbacks. The installer never erases `expdb`; the Kaeru header there is the
-unlock proof.
+`userdata` at the size the live GPT reports (9647071 sectors on the reviewed
+unit; other Echo Plus 2nd Gen eMMCs differ in the last partition) and writes
+both boot slots with verified readbacks. The installer never erases `expdb`;
+the Kaeru header there is the unlock proof.
 
 A unit that already runs the Kaeru chain starts in fastboot (**Action** at
 power-on) and skips the BROM and chain stages entirely.

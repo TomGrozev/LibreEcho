@@ -612,12 +612,18 @@ class LidarInstallerGateTests(unittest.TestCase):
         # Lidar has no Amonet ZIP pin at all; its chain is owner-built.
         self.assertNotIn("lidar", INSTALLER.AMONET_PINS)
 
-    def test_lidar_userdata_geometry_is_exact(self):
+    def test_lidar_userdata_accepts_each_units_stock_geometry(self):
         self.assertEqual(INSTALLER.USERDATA_LIDAR_STOCK_BYTES, 9647071 * 512)
-        self.assertEqual(INSTALLER.USERDATA_TARGET_BYTES["lidar"], frozenset({4939300352}))
-        self.assertEqual(INSTALLER._validate_userdata_partition_size(4939300352, "lidar"), 4939296768)
-        for wrong in (INSTALLER.USERDATA_BYTES, INSTALLER.USERDATA_BISCUIT_STOCK_BYTES,
-                      4939300352 + 512, INSTALLER.USERDATA_MAX_BYTES):
+        # The reviewed unit and the unit in #10 (9974751 sectors, 4 MiB boot areas).
+        for sectors in (9647071, 9974751):
+            with self.subTest(sectors=sectors):
+                size = sectors * 512
+                self.assertEqual(INSTALLER._validate_userdata_partition_size(size, "lidar"), size - size % 4096)
+        # Any live GPT size inside the shared bounds is accepted, rounded down to
+        # the 4 KiB ext4 size, as Radar and Biscuit already do.
+        odd = 4939300352 + 512
+        self.assertEqual(INSTALLER._validate_userdata_partition_size(odd, "lidar"), odd - odd % 4096)
+        for wrong in (INSTALLER.USERDATA_MIN_BYTES - 512, INSTALLER.USERDATA_MAX_BYTES + 4096):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(INSTALLER.InstallerError, "userdata partition size unsupported"):
                 INSTALLER._validate_userdata_partition_size(wrong, "lidar")
         # Radar and Biscuit keep their floor-plus-cap contract and legacy variants.

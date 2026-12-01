@@ -140,23 +140,24 @@ USERDATA_SUPPORTED_BYTES = frozenset((USERDATA_BYTES, USERDATA_VARIANT_BYTES))
 # still fails closed before any write.
 USERDATA_RADAR_STOCK_BYTES = (0x747FDE - 0x4D0000 + 1) * 512
 USERDATA_BISCUIT_STOCK_BYTES = (0x74BFDE - 0x4D0000 + 1) * 512
-# Lidar's stock GPT has one userdata partition of 9647071 sectors and no Amonet
-# repartitioning history (Platform tools/mt8167-arm64/libreecho_platform_targets.py:37).
-# Only that geometry is reviewed.
+# Lidar has no Amonet repartitioning history, so each unit keeps its own stock
+# GPT userdata: 9647071 sectors on the reviewed unit (Platform
+# tools/mt8167-arm64/libreecho_platform_targets.py:37) and 9974751 on another
+# Echo Plus 2nd Gen, whose boot areas are 4 MiB instead of 2 MiB while every
+# other partition offset still matches. The installer sizes the ext4 from the
+# live `partition-size:userdata`, so Lidar is not tied to one sector count; the
+# stock value stays only as the reviewed reference.
 USERDATA_LIDAR_STOCK_BYTES = 9647071 * 512
 USERDATA_TARGET_BYTES = {
     "radar_puffin": frozenset((USERDATA_RADAR_STOCK_BYTES,)),
     "biscuit": frozenset((USERDATA_BISCUIT_STOCK_BYTES,)),
-    "lidar": frozenset((USERDATA_LIDAR_STOCK_BYTES,)),
 }
-# Targets that must match their reviewed geometry exactly. Radar and Biscuit keep
-# the floor-plus-cap rule below for units with Amonet history; Lidar never had
-# that history, so a size outside its stock GPT is a different (or damaged) layout.
-USERDATA_EXACT_TARGETS = frozenset(("lidar",))
 # Any other userdata size is accepted when it is at least the smallest reviewed
 # layout and within a sane upper bound. The installed image identifies the
 # partition by PARTNAME=userdata plus the LIBREECHO_DATA ext4 label written
-# below, with the same floor (LibreEcho-Platform #249, LibreEcho #257).
+# below, with the same floor (LibreEcho-Platform #249, LibreEcho #257). The
+# device reports the live GPT size, so this bound only rejects a damaged or
+# foreign layout, not a different eMMC generation.
 USERDATA_MIN_BYTES = USERDATA_BYTES
 USERDATA_MAX_BYTES = 16 * 1024 * 1024 * 1024
 # Sparse userdata expands to roughly 1.09 GiB in LK. Do not apply the short
@@ -2176,14 +2177,7 @@ def _validate_android_sparse_image(path: Path, expected_bytes: int) -> int:
 
 
 def _validate_userdata_partition_size(size: int, target: str | None = None) -> int:
-    """Return the ext4 filesystem size for a reviewed userdata partition size."""
-    if target in USERDATA_EXACT_TARGETS:
-        if size not in USERDATA_TARGET_BYTES[target]:
-            raise InstallerError(
-                f"userdata partition size unsupported for {target}: expected "
-                f"{next(iter(USERDATA_TARGET_BYTES[target]))} bytes, got {size:#x}"
-            )
-        return size - size % 4096
+    """Return the ext4 filesystem size for the live userdata partition size."""
     supported = USERDATA_SUPPORTED_BYTES | USERDATA_TARGET_BYTES.get(target or "", frozenset())
     if size in supported or USERDATA_MIN_BYTES <= size <= USERDATA_MAX_BYTES:
         return size - size % 4096
