@@ -308,15 +308,15 @@ LIDAR_DONOR_REPORT = RELEASE_REPOSITORY + "/issues/394"
 LIDAR_CHAIN_SOURCES = {
     "kaeru": {
         "url": "https://github.com/TomGrozev/kaeru.git",
-        "commit": "fa5b9f467cf9df227b7f06b0045ed6180249f55e",
+        "commit": "d3a538be5acc1e72e2e67c454d4d7071e4db8891",
     },
     "amonet-koboreru": {
         "url": "https://github.com/TomGrozev/amonet-koboreru.git",
-        "commit": "858e467cd2a182c3027c9de1930992899fdf445a",
+        "commit": "b31c0843e60dc1ad3df1dd35958df79c84e8b205",
     },
     "amonet": {
         "url": "https://github.com/TomGrozev/amonet.git",
-        "commit": "0292159856be8faded0904440d218adca2c82634",
+        "commit": "8d752eb75ef509a8e8495ee283d869658f4e9ee9",
     },
 }
 # Kaeru's utils/requirements.txt with every version fixed; liblk has no release
