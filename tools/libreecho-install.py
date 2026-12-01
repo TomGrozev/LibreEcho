@@ -316,7 +316,7 @@ LIDAR_CHAIN_SOURCES = {
     },
     "amonet": {
         "url": "https://github.com/TomGrozev/amonet.git",
-        "commit": "2e984635a7eb72441e1b89d96668f71ae8650b9f",
+        "commit": "0292159856be8faded0904440d218adca2c82634",
     },
 }
 # Kaeru's utils/requirements.txt with every version fixed; liblk has no release

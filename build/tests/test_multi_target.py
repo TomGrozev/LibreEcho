@@ -472,8 +472,24 @@ class ReleaseTests(unittest.TestCase):
             (runs['biscuit'] / 'features/tts.squashfs').write_bytes(b'different')
             with self.assertRaisesRegex(ValueError, 'code parity'): assert_parity(runs)
             (runs['biscuit'] / 'features/tts.squashfs').write_bytes((runs['radar_puffin'] / 'features/tts.squashfs').read_bytes())
+            (runs['biscuit'] / 'features/airplay2.squashfs').write_bytes(b'different')
+            with self.assertRaisesRegex(ValueError, 'code parity'): assert_parity(runs)
+            (runs['biscuit'] / 'features/airplay2.squashfs').write_bytes((runs['radar_puffin'] / 'features/airplay2.squashfs').read_bytes())
             (runs['biscuit'] / 'zImage').unlink()
             with self.assertRaisesRegex(ValueError, 'missing shared input'): assert_parity(runs)
+
+    def test_parity_allows_lidar_airplay_variant_but_keeps_shared_features(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = {target: dev_fixture(root / target)[0] for target in ('radar_puffin', 'lidar')}
+            for target, run in runs.items(): bind_target(run, target, 'dev')
+            # build/build.sh compiles Lidar AirPlay with -DLIBREECHO_TARGET_LIDAR
+            # and a separate cache entry, so its payload is a real variant.
+            (runs['lidar'] / 'features/airplay2.squashfs').write_bytes(b'lidar airplay payload')
+            (runs['lidar'] / 'features/airplay2.manifest.json').write_text('{"feature": "airplay2", "target": "lidar"}\n')
+            assert_parity(runs)
+            (runs['lidar'] / 'features/tts.squashfs').write_bytes(b'different')
+            with self.assertRaisesRegex(ValueError, 'code parity'): assert_parity(runs)
 
     def test_legacy_radar_metadata_and_names_are_byte_identical_to_base(self):
         with tempfile.TemporaryDirectory() as tmp:

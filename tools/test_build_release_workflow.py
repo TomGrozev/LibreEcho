@@ -873,4 +873,11 @@ class SshInputInventoryTests(unittest.TestCase):
  def test_dropbear_is_only_built_when_ssh_is_enabled(self):
   self.assertIn('if [[ "$SSH_ENABLED" == 1 ]]; then',B[:B.index('DROPBEAR_BUILDER=')][-400:])
 
+class ReleaseGatePathTests(unittest.TestCase):
+ def test_lidar_release_rules_trigger_the_gate(self):
+  for event in ('pull_request','push'):
+   with self.subTest(event=event):
+    block=re.search(r'(?ms)^  '+event+r':\n(.*?)(?=^  \S)',GATE).group(1)
+    self.assertIn("- 'tools/lidar_release_rules.py'",block)
+
 if __name__=='__main__': unittest.main()
