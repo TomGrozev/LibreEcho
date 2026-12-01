@@ -22,8 +22,9 @@
 | Entry mode | USB fastboot on the stock device | MT8167 BROM on a stock unit (see below); fastboot only after the chain install |
 | Fastboot product | `RADAR` / `BISCUIT` | `LIDAR` |
 | Boot slots | `boot_a` / `boot_b`, readback accepts `*_x` names | `boot_a` / `boot_b` only; the Kaeru GPT has no `_x` stores |
-| userdata | target-specific accepted sizes | the size the live GPT reports, inside the installer's safe bounds (9647071 sectors on the reviewed unit); formatted by the installer |
-| expdb | not read | read-only check: first 16 bytes must start with the MTK magic `88 16 88 58` before any flash write |
+| userdata | target-specific accepted sizes | the size the live GPT reports, from the installer's safe bounds (2137088 to 33554432 sectors; 9647071 on the reviewed unit, 9974751 on the 4 MiB boot-area unit); formatted by the installer |
+| expdb, stock BROM | not read | the backup and the restore drill stop before writing when expdb already starts with the Kaeru magic `88 16 88 58`; that means the unit already runs Kaeru |
+| expdb, fastboot | not read | before each flash write, bytes 0 to 15 must start with the MTK image magic `88 16 88 58`; a `FASTBOOT_PLEASE` marker there means the chain is broken |
 | Kernel | `mt8163_arm32_defconfig`, Radar DTB | `mt8167_arm64_defconfig`, `libreecho-lidar.dtb`; OTA payloads stay ARM32 (armv7 userspace) |
 | Release | product-wide `radar-puffin-*` tags | same product-wide tag; Lidar assets are named `libreecho-lidar-*` |
 
@@ -38,7 +39,7 @@ instead, and the installer drives every stage from there.
 3. Press and hold the **Action** button and plug the power adapter in while
    still holding it.
 
-The host then sees a MediaTek preloader USB device, `0e8d:0003` (a normal boot
+The host then sees the MediaTek BROM USB device, `0e8d:0003` (a normal boot
 enumerates `0e8d:2000` instead); check with `lsusb`. If a stage reports that
 the unit is absent, unplug the power, re-enter BROM, and run the installer
 again. Once the chain is installed, hold the **Action** button at power-on to
@@ -69,7 +70,7 @@ The build needs, on `PATH`:
   `gcc-arm-none-eabi` and `gcc-arm-linux-gnueabihf` packages are not the
   pinned toolchain, but their program names work);
 - `git`, `make` and `python3` with the `venv` module and `pip`;
-- network access to the two fork repositories, PyPI and the pinned `liblk`
+- network access to the three fork repositories, PyPI and the pinned `liblk`
   commit.
 
 The installer refuses before cloning anything when a tool is missing and names
@@ -165,8 +166,9 @@ ending means the chain is incomplete.
 
 When `fastboot getvar product` answers `LIDAR`, the installer formats
 `userdata` at the size the live GPT reports (9647071 sectors on the reviewed
-unit; other Echo Plus 2nd Gen eMMCs differ in the last partition) and writes
-both boot slots with verified readbacks. The Lidar userdata image programs at
+unit, 9974751 on the 4 MiB boot-area unit; other Echo Plus 2nd Gen eMMCs
+differ in the last partition) and writes both boot slots with verified
+readbacks. The Lidar userdata image programs at
 most 256 MiB of allocated ext4 blocks; Radar and Biscuit keep their 64 MiB
 limit. The installer never erases `expdb`; the Kaeru header there is the
 unlock proof.

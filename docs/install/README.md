@@ -277,7 +277,7 @@ from there.
 2. Connect the USB pads to the computer.
 3. Press and hold the **Action** button and plug the power adapter in while
    still holding it.
-4. Check that the computer sees the MediaTek preloader USB device:
+4. Check that the computer sees the MediaTek BROM USB device:
 
    ```sh
    lsusb
