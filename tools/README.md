@@ -309,8 +309,11 @@ Filesystem-wide `Free blocks:` is a count, never a block address.
 
 Android `DONT_CARE` chunks cover only blocks ext4 marks free. Every allocated
 block, including zeroed inode tables, bitmaps and journal blocks, is emitted as
-`RAW`. No host filesystem hole support is required. The 64 MiB programmed-data
-limit, product identity checks, and exact two-layout allowlist are retained.
+`RAW`. No host filesystem hole support is required. The programmed-data limit
+is 64 MiB for Radar and Biscuit and 256 MiB for Lidar, whose ~5 GiB userdata
+allocates more than 64 MiB in inode tables and journal alone. Product identity
+checks and the exact two-layout allowlist are retained for Radar and Biscuit;
+Lidar accepts the live GPT userdata size inside the shared bounds.
 This initialisation is not a secure erase of unallocated old data.
 
 The corresponding Platform image must accept 2,137,088 and 2,153,472 sectors for

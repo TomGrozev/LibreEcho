@@ -166,8 +166,10 @@ ending means the chain is incomplete.
 When `fastboot getvar product` answers `LIDAR`, the installer formats
 `userdata` at the size the live GPT reports (9647071 sectors on the reviewed
 unit; other Echo Plus 2nd Gen eMMCs differ in the last partition) and writes
-both boot slots with verified readbacks. The installer never erases `expdb`;
-the Kaeru header there is the unlock proof.
+both boot slots with verified readbacks. The Lidar userdata image programs at
+most 256 MiB of allocated ext4 blocks; Radar and Biscuit keep their 64 MiB
+limit. The installer never erases `expdb`; the Kaeru header there is the
+unlock proof.
 
 A unit that already runs the Kaeru chain starts in fastboot (**Action** at
 power-on) and skips the BROM and chain stages entirely.

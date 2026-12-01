@@ -1530,23 +1530,29 @@ class LidarBackupBehaviourTests(unittest.TestCase):
             fake_executable(root, "mke2fs")
             fake_executable(root, "dumpe2fs")
             flashes: list = []
+            budgets: list = []
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(INSTALLER, "verify_fastboot_product", return_value="lidar"))
                 stack.enter_context(mock.patch.object(
-                    INSTALLER, "_fastboot_partition_size", return_value=INSTALLER.USERDATA_LIDAR_STOCK_BYTES))
+                    INSTALLER, "_fastboot_partition_size", return_value=9974751 * 512))
                 stack.enter_context(mock.patch.object(INSTALLER, "_userdata_ext4_features", return_value="extents"))
                 stack.enter_context(mock.patch.object(INSTALLER, "_run_command",
                                                       return_value=subprocess.CompletedProcess([], 0, "", "")))
-                def write_sparse(_raw, sparse, *_):
+                def write_sparse(_raw, sparse, _size, _metadata, budget):
+                    budgets.append(budget)
                     Path(sparse).write_bytes(b"sparse")
                     return 1234
+                def validate_sparse(_sparse, _size, budget):
+                    budgets.append(budget)
+                    return 1234
                 stack.enter_context(mock.patch.object(INSTALLER, "_write_userdata_sparse", side_effect=write_sparse))
-                stack.enter_context(mock.patch.object(INSTALLER, "_validate_android_sparse_image", return_value=1234))
+                stack.enter_context(mock.patch.object(INSTALLER, "_validate_android_sparse_image", side_effect=validate_sparse))
                 stack.enter_context(mock.patch.object(INSTALLER, "_run_command_with_heartbeat",
                                                       side_effect=lambda argv, *a, **k: flashes.append(list(argv))))
                 INSTALLER.format_userdata_in_fastboot(str(root / "fastboot"), "SERIAL", 30)
         self.assertEqual(len(flashes), 1)
         self.assertEqual(flashes[0][flashes[0].index("flash") + 1], "userdata")
+        self.assertEqual(budgets, [INSTALLER.USERDATA_WRITE_BUDGETS["lidar"]] * 2)
 
 
 class RadarKaeruMigrationKitTests(unittest.TestCase):

@@ -183,6 +183,10 @@ BOOT_DIAGNOSTIC_LABELS = frozenset({
 BOOT_SLOT_PREFLIGHT_UPTIME_SECONDS = 120
 BOOT_SLOT_PREFLIGHT_TIMEOUT = 180
 BOOTOPT = b"bootopt=64S3,32N2,32N2"
+# The MT8167 Lidar kernel is arm64; its boot image, like stock boot_a, carries
+# 64N2 as the 64-bit kernel page-size contract.
+BOOTOPT_LIDAR = b"bootopt=64S3,32N2,64N2"
+BOOTOPT_TARGETS = {"lidar": BOOTOPT_LIDAR}
 RELEASE_REPOSITORY = "https://github.com/aslater3/LibreEcho"
 # Pinned community Amonet ZIPs, identical to the web installer's profiles.js.
 # Each target has its own archive. Payloads are chosen by exact lk_build_desc.
@@ -2853,8 +2857,9 @@ def supervise_setup(
         return "detached"
 
 
-def validate_public_boot_image(path: Path, expected_sha256: str) -> None:
-    """Accept only the complete verified ARMv7 6.1 Android-v0 image."""
+def validate_public_boot_image(path: Path, expected_sha256: str,
+                               target: str = "radar_puffin") -> None:
+    """Accept only the complete verified Android-v0 image for the target's boot contract."""
     _safe_regular(path)
     if path.stat().st_size != BOOT_BYTES or _sha256(path) != expected_sha256:
         raise InstallerError("published boot image digest or size mismatch")
@@ -2862,7 +2867,7 @@ def validate_public_boot_image(path: Path, expected_sha256: str) -> None:
         header = stream.read(576)
     if (len(header) != 576 or header[:8] != b"ANDROID!"
             or not struct.unpack_from("<I", header, 8)[0]
-            or not header[64:576].startswith(BOOTOPT)):
+            or not header[64:576].startswith(BOOTOPT_TARGETS.get(target, BOOTOPT))):
         raise InstallerError("published boot image has an unsupported boot contract")
 
 
@@ -3435,7 +3440,7 @@ def one_shot(
             release_dir = Path(release_dir)
         manifest, bundle = _prepare(release_dir, cache_root, release_tag, target)
         boot = cache_root / release_tag / "bundle" / manifest["boot"]["name"]
-        validate_public_boot_image(boot, manifest["boot"]["sha256"])
+        validate_public_boot_image(boot, manifest["boot"]["sha256"], target)
         state_path = _state_path(state_root, install_id)
         bundle_sha = _sha256(bundle)
         # Durable state is never discarded by a fresh run. An unresolved brick marker (any release
@@ -3784,7 +3789,7 @@ def continue_one_shot(
         if _sha256(bundle) != state["bundle_sha256"]:
             raise InstallerError("cached bundle hash changed since Amonet handoff")
         boot = cache_root / release / "bundle" / manifest["boot"]["name"]
-        validate_public_boot_image(boot, manifest["boot"]["sha256"])
+        validate_public_boot_image(boot, manifest["boot"]["sha256"], saved_target)
         if slots not in {"a", "b", "both"}:
             raise InstallerError("slots must be a, b, or both")
         selected = ("a", "b") if slots == "both" else (slots,)
